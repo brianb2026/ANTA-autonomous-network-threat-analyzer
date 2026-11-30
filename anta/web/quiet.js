@@ -80,6 +80,7 @@ TOOLS.quiet = (box) => {
     { label: "Names looked up", type: "num", get: (r) => r.dns_names },
     { label: "In DNS names", type: "bytes", get: (r) => r.dns_bytes },
     { label: "Room to hide (at most)", type: "bytes", get: (r) => r.room },
+    { label: "Sent most to", type: "text", get: (r) => (r.to || []).slice(0, 3).map((t) => t.to).join(", ") || "—" },
     { label: "Longest quiet", type: "text", get: (r) => (r.silent ? "the whole time"
       : r.quiet.length ? `${quietDur(r.quiet[0].seconds)} from ${quietWhen(r.quiet[0].from)}` : "—") },
   ], d.devices, { onRow: (e, r) => quietMenu(e, r), defaultSort: { col: 6, dir: -1 } });

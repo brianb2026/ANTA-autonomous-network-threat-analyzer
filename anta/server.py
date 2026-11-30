@@ -30,7 +30,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from aiohttp import WSMsgType, web
 
-from . import (apps, ask, ask_answers, assets, before, casefile, diagnose, explain_ai, flowlog, geoip, hunt, ignore,
+from . import (apps, ask, ask_answers, assets, before, casefile, checkup, diagnose, explain_ai, flowlog, geoip, hunt, ignore,
                ingest, lint, logins, moves, netmap, paths, personality, physics, policy, quicklook, quiet, rhythm, rules,
                scopes, seal, settings, software, storyline, timeline, triage)
 from .agent import PROVIDERS, AgentError, AgentSettings, Reviewer
@@ -1403,7 +1403,7 @@ class Dashboard:
 
     DOWNLOAD_TTL = 900
     TEXT_TYPES = {"csv": ("text/csv; charset=utf-8", ".csv"), "txt": ("text/plain; charset=utf-8", ".txt"),
-                  "json": ("application/json", ".json")}
+                  "json": ("application/json", ".json"), "html": ("text/html; charset=utf-8", ".html")}
 
     def _offer(self, path: str, name: str, content_type: str) -> dict:
         token = secrets.token_urlsafe(18)
@@ -1539,7 +1539,7 @@ class Dashboard:
         body = await self._body(request)
         kind, content = body.get("type"), body.get("content")
         if kind not in self.TEXT_TYPES or not isinstance(content, str):
-            return json_response({"error": "type must be csv, txt or json, with string content"}, status=400)
+            return json_response({"error": "type must be csv, txt, json or html, with string content"}, status=400)
         content_type, ext = self.TEXT_TYPES[kind]
         name = safe_name(str(body.get("name") or "anta"), "anta")
         if not name.lower().endswith(ext):
@@ -1865,16 +1865,19 @@ class Dashboard:
         """The certificate of quiet (quiet.py): per device, what it sent to the internet openly,
         the most it could have hidden in headers and timing, and when it sent nothing at all."""
         try:
-            sessions = await self._sessions_in(request)
-            scope = self._scope(request.query.get("scope"))
-            within = self._within(scope, "")
-            icmp = await self.packets.packet_times(f"({within}) && (icmp || icmpv6)" if within else "icmp || icmpv6", 50000)
-            other = "(ip || ipv6) && !tcp && !udp && !icmp && !icmpv6"
-            other_rows = await self.packets.packet_times(f"({within}) && ({other})" if within else other, 50000)
-            st = await self.packets.stats(within, "", 0, [], ["tcp.urgent_pointer != 0 && tcp.flags.urg == 0",
-                                                              "tcp.flags.res != 0 || ip.flags.rb == 1"])
+            return json_response(await self._quiet(request))
         except PacketError as exc:
             return json_response({"error": str(exc)}, status=exc.status)
+
+    async def _quiet(self, request: web.Request) -> dict:
+        sessions = await self._sessions_in(request)
+        scope = self._scope(request.query.get("scope"))
+        within = self._within(scope, "")
+        icmp = await self.packets.packet_times(f"({within}) && (icmp || icmpv6)" if within else "icmp || icmpv6", 50000)
+        other = "(ip || ipv6) && !tcp && !udp && !icmp && !icmpv6"
+        other_rows = await self.packets.packet_times(f"({within}) && ({other})" if within else other, 50000)
+        st = await self.packets.stats(within, "", 0, [], ["tcp.urgent_pointer != 0 && tcp.flags.urg == 0",
+                                                          "tcp.flags.res != 0 || ip.flags.rb == 1"])
         counts = st["stats"].get("counts") or [{}, {}]
         props = st["stats"].get("properties") or {}
         used = {"urgent": counts[0].get("count", 0), "reserved": counts[1].get("count", 0)}
@@ -1883,7 +1886,32 @@ class Dashboard:
         result["names"] = [os.path.basename(p) for p, _ in self.packets.files.inputs()]
         result["recording"] = self._recording()
         result["scoped"] = bool(scope)
-        return json_response(result)
+        return result
+
+    async def checkup_get(self, request: web.Request) -> web.Response:
+        """The checkup report (checkup.py): the whole network for an IT client, or ?device= one
+        device for its maker, as data and as a self-contained HTML page."""
+        device = request.query.get("device") or None
+        if device:
+            try:
+                device = str(ipaddress.ip_address(device))
+            except ValueError:
+                return json_response({"error": "device must be an IP address"}, status=400)
+        try:
+            sessions = await self._sessions_in(request)
+            rows = await self._asset_rows(self._scope(request.query.get("scope")))
+            sw = await self._software(sessions)
+            q = await self._quiet(request)
+            try:
+                sealed = await self._seal_report()
+            except PacketError:
+                sealed = None  # (a live capture with nothing recorded yet: no file to fingerprint)
+        except PacketError as exc:
+            return json_response({"error": str(exc)}, status=exc.status)
+        loop = asyncio.get_running_loop()
+        lg = await loop.run_in_executor(None, logins.report, sessions)
+        r = await loop.run_in_executor(None, checkup.build, rows, sw, lg, q, sealed, list(self.analyzer.alerts.values()), device)
+        return json_response({"report": r, "html": checkup.render(r), "file_name": checkup.file_name(r)})
 
     async def software_list(self, request: web.Request) -> web.Response:
         """Installed software read from the outside (software.py): each device's programs and
@@ -2449,6 +2477,7 @@ class Dashboard:
         app.router.add_get("/api/software", self.software_list)
         app.router.add_get("/api/seal", self.seal_get)
         app.router.add_get("/api/quiet", self.quiet_get)
+        app.router.add_get("/api/checkup", self.checkup_get)
         app.router.add_get("/api/before", self.before_get)
         app.router.add_get("/api/moves", self.moves_get)
         app.router.add_post("/api/seal", self.seal_post)

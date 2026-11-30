@@ -63,6 +63,12 @@ def _outside_filter(ip: str) -> str:
             "ip.dst == 100.64.0.0/10 || ip.dst == 169.254.0.0/16 || ip.dst == 224.0.0.0/4 || ip.dst == 255.255.255.255)")
 
 
+def _dest(s: dict) -> str:
+    """The server name a connection gives (TLS server name, HTTP Host), or ""."""
+    name = (s.get("tls") or {}).get("sni") or next((h.get("host") for h in s.get("http") or [] if h.get("host")), "")
+    return str(name).split(":")[0].lower()[:253]
+
+
 def certify(sessions: list[dict], icmp: list[tuple], other: list[tuple], used: dict, span: tuple[float, float] | None,
             scope_of=None) -> dict:
     """The certificate. `icmp`/`other`: (time, source, destination, length) of ICMP packets and of
@@ -88,7 +94,7 @@ def certify(sessions: list[dict], icmp: list[tuple], other: list[tuple], used: d
             if len(dev) >= MAX_DEVICES:
                 return None
             x = dev[ip] = {"ip": ip, "connections": 0, "packets": 0, "open": 0, "encrypted": 0, "icmp": 0, "other": 0,
-                           "bits": defaultdict(int), "spans": []}
+                           "bits": defaultdict(int), "spans": [], "to": {}}
         return x
 
     urgent_free = not used.get("urgent")
@@ -127,6 +133,14 @@ def certify(sessions: list[dict], icmp: list[tuple], other: list[tuple], used: d
             x["open"] += payload
             if enc:
                 x["encrypted"] += payload
+            where = _dest(s) or peer  # (where it went: the server's name when the connection gives one)
+            t = x["to"].get(where)
+            if t is None and len(x["to"]) < 2000:
+                t = x["to"][where] = {"to": where, "bytes": 0, "encrypted": 0, "connections": 0}
+            if t is not None:
+                t["bytes"] += payload
+                t["encrypted"] += payload if enc else 0
+                t["connections"] += 1
             b = x["bits"]
             b["ip6_flow" if ":" in me else "ip4_id"] += pk * ROOM["ip6_flow" if ":" in me else "ip4_id"][0]
             if tcp:
@@ -181,6 +195,7 @@ def certify(sessions: list[dict], icmp: list[tuple], other: list[tuple], used: d
             "room_parts": {k: math.ceil(v / 8) for k, v in sorted(x["bits"].items(), key=lambda kv: -kv[1]) if v},
             "silent": x["packets"] == 0 and not names.get(ip), "quiet": quiet[:3],
             "quiet_seconds": sum(q["seconds"] for q in quiet),
+            "to": sorted((x.get("to") or {}).values(), key=lambda t: -t["bytes"])[:8],
             "filter": _outside_filter(ip),
         })
     devices.sort(key=lambda r: (r["silent"], -r["room"], -r["open"], r["ip"]))
