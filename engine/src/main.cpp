@@ -24,6 +24,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "capture.h"
@@ -1626,6 +1627,40 @@ int main(int argc, char** argv) {
         emitter.line(w.str());
     };
 
+    // Packets that make no TCP or UDP session (ICMP, other IP protocols) still carry data: their
+    // totals per (source, destination, protocol) are reported every few seconds, so a flow log keeps
+    // them too. Past the cap, a source's further destinations are counted together as "*".
+    struct OtherTotal {
+        uint64_t packets = 0, bytes = 0, first = 0, last = 0;
+    };
+    std::map<std::tuple<std::string, std::string, int>, OtherTotal> other_out;
+    auto note_other = [&](const PacketInfo& p) {
+        if (p.src.family == 0 || p.dst.family == 0) return;
+        auto key = std::make_tuple(p.src.str(), p.dst.str(), static_cast<int>(p.proto));
+        auto it = other_out.find(key);
+        if (it == other_out.end()) {
+            if (other_out.size() >= 4096) std::get<1>(key) = "*";
+            it = other_out.try_emplace(key).first;
+            if (!it->second.first) it->second.first = p.ts_us;
+        }
+        it->second.packets++;
+        it->second.bytes += p.payload_len;
+        it->second.last = p.ts_us;
+    };
+    auto emit_other = [&]() {
+        if (other_out.empty()) return;
+        JsonWriter w;
+        w.begin_object().kv("type", "other").key("flows").begin_array();  // [src, dst, proto, packets, bytes, first, last]
+        for (const auto& [k, t] : other_out) {
+            w.begin_array().value(std::get<0>(k)).value(std::get<1>(k)).value(static_cast<uint64_t>(std::get<2>(k)));
+            w.value(t.packets).value(t.bytes).value(static_cast<double>(t.first) / 1e6).value(static_cast<double>(t.last) / 1e6);
+            w.end_array();
+        }
+        w.end_array().end_object();
+        emitter.line(w.str());
+        other_out.clear();
+    };
+
     auto on_packet = [&](const RawPacket& raw) {
         if ((++packets & 0x3FF) == 0 && emitter.broken()) source->stop();  // downstream reader is gone
         if (feed_pps > 0) {
@@ -1651,7 +1686,7 @@ int main(int argc, char** argv) {
             case DissectResult::NotIp: ++not_ip; record_arp(raw); return;
             case DissectResult::Truncated: ++truncated; return;
             case DissectResult::Fragment: ++fragments; return;
-            case DissectResult::UnsupportedL4: ++other_l4; return;
+            case DissectResult::UnsupportedL4: ++other_l4; note_other(info); return;
         }
         last_pkt_ts = raw.ts_us;
         if (print_packets) {
@@ -1672,6 +1707,7 @@ int main(int argc, char** argv) {
         static uint64_t last_stats = 0;
         if (now >= last_stats + 5'000'000) {
             last_stats = now;
+            emit_other();
             emit_stats(false);
         }
     };
@@ -1681,6 +1717,7 @@ int main(int argc, char** argv) {
                  cap.bpf.empty() ? "" : (" filter: " + cap.bpf).c_str());
     bool ok = source->run(on_packet, on_idle);
     table.flush_all();
+    emit_other();
     emit_stats(true);
     emitter.close();
     g_emitter.store(nullptr);

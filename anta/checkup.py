@@ -82,9 +82,9 @@ def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: d
     findings.sort(key=lambda f: (f["priority"], f["devices"], f["what"]))
     out_by_ip = {d["ip"]: d for d in quiet.get("devices") or []}
     left = [{"ip": d["ip"], "sent": d["open"], "encrypted": d["encrypted"], "connections": d["connections"],
-             "to": d.get("to") or []}
+             "in_names": d.get("dns_bytes") or 0, "to": d.get("to") or []}
             for d in quiet.get("devices") or [] if not d.get("silent") and (not device or d["ip"] == device)]
-    left.sort(key=lambda d: -d["sent"])
+    left.sort(key=lambda d: -(d["sent"] + d["in_names"]))
     report = {
         "kind": "device" if device else "network", "device": device,
         "generated": time.time(), "names": quiet.get("names") or [], "first": quiet.get("first"), "last": quiet.get("last"),
@@ -184,6 +184,12 @@ def _bytes(n) -> str:
             return f"{n:.1f} {unit}"
 
 
+def _where(t: dict) -> str:
+    via = f", {html.escape(t['via'])}" if t.get("via") else ""
+    only = ", <b>only this device</b>" if t.get("devices") == 1 else ""
+    return f"{html.escape(t['to'])} ({_bytes(t['bytes'])}{via}{only})"
+
+
 def _table(head: list[str], rows: list[list[str]]) -> str:
     top = "<tr>" + "".join(f"<th>{html.escape(h)}</th>" for h in head) + "</tr>" if any(head) else ""
     return ("<div class=wrap><table>" + top + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
@@ -230,11 +236,13 @@ def render(r: dict) -> str:
              e(d.get("os") or "—"),
              e(d.get("vendor") or "—")] for d in r["devices"]]))
     out.append("<h2>What left the network</h2><p class=small>Everything each device sent to the internet: how much, how much of "
-               "it was encrypted, and where the most went.</p>")
+               "it was encrypted, what it put into the names it looked up (the resolver passes them on, so data can leave that "
+               "way too), and where it went: places no other device here sends to come first, since a small leak "
+               "hides among everyday traffic by size but not by where it goes.</p>")
     if r["left"]:
-        out.append(_table(["Device", "Sent", "Encrypted", "Connections", "Sent most to"], [
-            [f"<code class=ip>{e(d['ip'])}</code>", _bytes(d["sent"]), _bytes(d["encrypted"]), f"{d['connections']:,}",
-             "<br>".join(f"{e(t['to'])} ({_bytes(t['bytes'])})" for t in d["to"][:5]) or "—"] for d in r["left"]]))
+        out.append(_table(["Device", "Sent", "Encrypted", "In name lookups", "Connections", "Where it went"], [
+            [f"<code class=ip>{e(d['ip'])}</code>", _bytes(d["sent"]), _bytes(d["encrypted"]), _bytes(d["in_names"]),
+             f"{d['connections']:,}", "<br>".join(_where(t) for t in d["to"][:5]) or "—"] for d in r["left"]]))
     else:
         out.append("<p>Nothing was sent to the internet while this was recorded.</p>")
     out.append("<h2>How this was made</h2><p class=small>ANTA read a recording of the network's traffic and sent nothing to any "

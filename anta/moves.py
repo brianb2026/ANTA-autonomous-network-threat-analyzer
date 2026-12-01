@@ -29,7 +29,6 @@ GENERIC = re.compile(
     r"amazon[\w-]*|echo[\w-]*|chromecast|desktop|windows|linux|raspberrypi|ubuntu(?:-server)?|debian|kali|fedora|"
     r"openwrt|dd-?wrt|router|gateway|homeassistant|android-?\w{0,4})$", re.I)
 HANDOVER = 1800.0  # seconds: a common name links two MACs only when one starts this soon after the other stopped
-DHCP_TYPES = {1: "discover", 3: "request", 4: "decline", 5: "ack", 6: "nak", 7: "release", 8: "inform"}
 
 
 def randomised(mac: str) -> bool:

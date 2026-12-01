@@ -31,7 +31,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from aiohttp import WSMsgType, web
 
 from . import (apps, ask, ask_answers, assets, before, casefile, checkup, diagnose, explain_ai, flowlog, geoip, hunt, ignore,
-               ingest, lint, logins, moves, netmap, paths, personality, physics, policy, quicklook, quiet, rhythm, rules,
+               ingest, ledger, lint, logins, moves, netmap, paths, personality, physics, policy, quicklook, quiet, rhythm, rules,
                scopes, seal, settings, software, storyline, timeline, triage)
 from .agent import PROVIDERS, AgentError, AgentSettings, Reviewer
 from .agent_context import AgentContext
@@ -123,6 +123,9 @@ class Dashboard:
         with contextlib.suppress(OSError):
             os.makedirs(self.flowlog.dir, mode=0o700, exist_ok=True)
             self.flowlog.prune()
+        # The demo's own flow log: it records like a live capture, apart from the real one, fresh each run.
+        self.demolog = flowlog.FlowLog(os.path.join(self.prefs_dir, "demo-flows"))
+        self._demo_beat = 0.0
         self.analyzer.intel = self.intel
         self.analyzer.geo = self.geo
         # Detection: the model ANTA started with (built in), a model the user added, or the
@@ -209,6 +212,9 @@ class Dashboard:
             kind = rec.get("type")
             if kind == "session" and rec.get("final"):
                 self._log_flow(rec)
+            if kind == "other":  # (ICMP and other protocols' totals: for the flow log only)
+                self._log_other(rec)
+                continue
             if kind == "packet":  # live packet view feed
                 self.packets.on_packet(rec)
                 continue
@@ -235,21 +241,67 @@ class Dashboard:
             except Exception as exc:  # one bad record must not stop the pipeline
                 print(f"anta: failed to analyse record: {exc!r}", file=sys.stderr)
 
+    def _flow_target(self):
+        """(the flow log to write to, whether its lines were seen live), or None: live captures go to
+        the flow log, opened files only if set, and the demo to its own log as if live."""
+        state = self.sessions.state if self.sessions else {}
+        if state.get("demo"):
+            return self.demolog, False
+        mode = state.get("mode") or "live"
+        return (self.flowlog, mode != "live") if self.settings["flowlog_live" if mode == "live" else "flowlog_files"] else None
+
+    def reset_demolog(self) -> None:
+        self.demolog.close()
+        for f in self.demolog.files():
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(self.demolog.dir, f["name"]))
+        self.demolog = flowlog.FlowLog(self.demolog.dir)
+        self._demo_beat = 0.0
+
     def _log_flow(self, rec: dict) -> None:
-        """One flow-log line per finished session, for live captures (and opened files, if set)."""
-        mode = (self.sessions.state.get("mode") if self.sessions else "live") or "live"
-        if not self.settings["flowlog_live" if mode == "live" else "flowlog_files"]:
+        """One flow-log line per finished session."""
+        target = self._flow_target()
+        if not target:
             return
+        log, replayed = target
         try:
-            self.flowlog.write(validate_session(rec), self.geo)
+            rec = validate_session(rec)
+            if log is self.demolog and rec["end"] - self._demo_beat >= flowlog.HEARTBEAT:
+                self._demo_beat = rec["end"]  # (the demo's heartbeats keep the capture's clock, like its lines)
+                log.heartbeat(rec["end"])
+            log.write(rec, self.geo, replayed=replayed)
         except (InvalidRecord, TypeError, ValueError, OSError) as exc:
             print(f"anta: flow log: {exc}", file=sys.stderr)
 
+    def _log_other(self, rec: dict) -> None:
+        """Flow-log lines for the engine's totals of packets that make no TCP/UDP session."""
+        target = self._flow_target()
+        if not target or not isinstance(rec.get("flows"), list):
+            return
+        log, replayed = target
+        for row in rec["flows"][:5000]:
+            try:
+                src, dst, proto, packets, size, first, last = row
+                src = str(ipaddress.ip_address(src))
+                dst = "*" if dst == "*" else str(ipaddress.ip_address(dst))
+                if not (0 <= int(proto) <= 255 and 0 <= int(packets) < 2**53 and 0 <= int(size) < 2**53):
+                    continue
+                log.other(src, dst, int(proto), int(packets), int(size), float(first), float(last), replayed=replayed)
+            except (TypeError, ValueError, OSError):
+                continue  # (a malformed row is skipped, never trusted)
+
     async def flusher(self) -> None:
         """Coalesce alert updates so a busy channel doesn't flood the browser."""
-        last_summary = 0.0
+        last_summary = last_beat = 0.0
         while True:
             await asyncio.sleep(0.25)
+            if self._capturing() and self.settings["flowlog_live"] and time.time() - last_beat >= flowlog.HEARTBEAT:
+                last_beat = time.time()  # (the flow log shows the recorder was running: ledger.py)
+                es = self.analyzer.engine_stats
+                try:
+                    self.flowlog.heartbeat(last_beat, int(es.get("kernel_dropped") or 0) + int(es.get("if_dropped") or 0))
+                except OSError as exc:
+                    print(f"anta: flow log: {exc}", file=sys.stderr)
             if self.pending or self.retracted:
                 batch = [alert_summary(a) for a in self.pending.values()]
                 gone = sorted(self.retracted)
@@ -447,6 +499,7 @@ class Dashboard:
                     return json_response({"error": "invalid filter"}, status=400)
                 state = await sessions.start_live(body["iface"], bpf, bool(body.get("record", True)))
             elif mode == "demo":
+                self.reset_demolog()
                 state = await sessions.start_demo()
             else:
                 return json_response({"error": "mode must be file, live or demo"}, status=400)
@@ -1759,6 +1812,13 @@ class Dashboard:
         return bool(self.packets.files.live and self.sessions
                     and self.sessions.state.get("state") in ("preparing", "starting", "authorizing", "running"))
 
+    def _capturing(self) -> bool:
+        """Packets are being captured live right now: a live capture is running and its engine reported
+        within the last minute (it does every 5 seconds), so a stalled or killed engine doesn't count."""
+        state = self.sessions.state if self.sessions else {}
+        return (state.get("mode") == "live" and state.get("state") == "running"
+                and time.time() - float(self.analyzer.engine_stats.get("ts") or 0) < 60)
+
     async def _seal_report(self, fresh: bool = False) -> dict:
         """The tamper seal (seal.py) for the open capture, kept until the file or its seal changes."""
         files = self.packets.files.inputs()
@@ -1887,6 +1947,29 @@ class Dashboard:
         result["recording"] = self._recording()
         result["scoped"] = bool(scope)
         return result
+
+    async def ledger_get(self, request: web.Request) -> web.Response:
+        """The recorded history (ledger.py): what left the network between ?from= and ?to= (epoch
+        seconds; the last 24 hours by default), whether the flow log is intact, and whether the
+        recorder was running throughout."""
+        now = time.time()
+        demo = bool(self.sessions and self.sessions.state.get("demo"))
+        log = self.demolog if demo else self.flowlog  # (while the demo is open: its own recording)
+        log.flush()
+        loop = asyncio.get_running_loop()
+        first, last = await loop.run_in_executor(None, ledger.span, log.dir) if demo else (None, None)
+        try:
+            last = float(request.query.get("to") or last or now)
+            first = float(request.query.get("from") or first or last - 86400)
+        except ValueError:
+            return json_response({"error": "from and to must be times in seconds"}, status=400)
+        if not (0 <= first < last <= now + 86400 and last - first <= 366 * 86400):
+            return json_response({"error": "choose a stretch of up to a year that ends before tomorrow"}, status=400)
+        result = await loop.run_in_executor(None, ledger.answer, log.dir, first, last)
+        result["recording"] = self._capturing() and bool(self.settings["flowlog_live"])
+        result["demo"] = demo
+        result["dir"] = log.dir
+        return json_response(result)
 
     async def checkup_get(self, request: web.Request) -> web.Response:
         """The checkup report (checkup.py): the whole network for an IT client, or ?device= one
@@ -2478,6 +2561,7 @@ class Dashboard:
         app.router.add_get("/api/seal", self.seal_get)
         app.router.add_get("/api/quiet", self.quiet_get)
         app.router.add_get("/api/checkup", self.checkup_get)
+        app.router.add_get("/api/ledger", self.ledger_get)
         app.router.add_get("/api/before", self.before_get)
         app.router.add_get("/api/moves", self.moves_get)
         app.router.add_post("/api/seal", self.seal_post)

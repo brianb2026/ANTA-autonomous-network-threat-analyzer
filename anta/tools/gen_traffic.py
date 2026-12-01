@@ -31,10 +31,12 @@ import base64
 import datetime as dt
 import os
 import random
+import struct
 
 from .pcapgen import (ACK, BROWSER_CIPHERS, BROWSER_EXTS, FIN, MALWARE_CIPHERS, MALWARE_EXTS, PSH, SYN,
-                      PcapWriter, TcpConversation, arp_frame, dns_query, dns_response, ipv4_fragment, ocsp_response,
-                      tcp_frame, tls_app_data, tls_client_hello, tls_server_hello, udp_frame)
+                      PcapWriter, TcpConversation, _checksum, _ip, _l2, arp_frame, dns_query, dns_response,
+                      ipv4_fragment, ocsp_response, tcp_frame, tls_app_data, tls_client_hello, tls_server_hello,
+                      udp_frame)
 
 RESOLVER = "10.0.0.1"
 RESOLVER6 = "fd00::1"
@@ -54,6 +56,15 @@ SITES6 = {name: f"2001:db8:{i + 1:x}::443" for i, name in enumerate(SITES)}
 # Benign periodic services many hosts share (chat websocket keepalive, endpoint agent check-in).
 SLACK_WSS = ("wss-primary.slack.com", "3.92.181.120")
 AGENT = ("telemetry.edr-vendor.com", "52.40.17.9")
+
+
+# The demo's quiet leaks (Scenario.quiet_leaks): ordinary workstations that also browse, each leaking
+# a little, slowly, somewhere plausible. (device, how, bytes it carries out, where it goes)
+QUIET_LEAKS = [("10.0.0.12", "data in names looked up through the office resolver", 40 * 16, "cdn-pixel.net"),
+               ("10.0.0.15", "data inside ping packets", 20 * 512, "66.42.98.91"),
+               ("10.0.0.17", "small HTTPS uploads at irregular times to a note-taking app", 10 * 2000, "api.notes-sync.app"),
+               ("10.0.0.19", "a connection from outside, answered with data", 40_000, "149.28.40.80"),
+               ("10.0.0.21", "data in a web address (an ad pixel)", 1500, "pixel.ad-metrics.net")]
 
 
 class Scenario:
@@ -564,6 +575,45 @@ class Scenario:
             c.send(0, tls_app_data(rng, n), gap=0.00012, reorder=0.02, duplicate=0.005)
             c.send(1, tls_app_data(rng, 33))
             sent += n
+        c.close()
+
+    def quiet_leaks(self):
+        """QUIET_LEAKS: small, slow leaks from workstations that also browse normally (no alert expected:
+        what left the network shows them)."""
+        rng, t0 = self.rng, self.t0
+        t = t0 + 20
+        for _ in range(40):  # 1. names like cache-busting ones, at irregular times
+            self.dns_lookup("10.0.0.12", t, f"{rng.randbytes(8).hex()}.img.cdn-pixel.net", "45.63.21.62")
+            t += rng.uniform(5, 25)
+        for k in range(20):  # 2. pings with 512 bytes of data each
+            body = struct.pack("!BBHHH", 8, 0, 0, 0x0F0F, k) + rng.randbytes(508)
+            body = body[:2] + struct.pack("!H", _checksum(body)) + body[4:]
+            self.w.add(t0 + 35 + k * 28 + rng.uniform(0, 6), _l2("10.0.0.15", _ip("10.0.0.15", "66.42.98.91", 1, body,
+                                                                                 self.w.next_ident())))
+        t = t0 + 50
+        for _ in range(10):  # 3. a 2 KB HTTPS upload at irregular times to a plausible app
+            self.dns_lookup("10.0.0.17", t - 0.1, "api.notes-sync.app", "45.63.21.61")
+            c = TcpConversation(self.w, "10.0.0.17", self.eport("10.0.0.17"), "45.63.21.61", 443, t, rtt=0.03, rng=rng)
+            t += rng.uniform(25, 95)
+            c.handshake()
+            c.send(0, tls_client_hello("api.notes-sync.app", BROWSER_CIPHERS, BROWSER_EXTS, rng=rng))
+            c.send(1, tls_server_hello(rng) + tls_app_data(rng, 3000))
+            c.send(0, tls_app_data(rng, 2000))
+            c.send(1, tls_app_data(rng, 40))
+            c.close()
+        # 4. A computer outside connects in; the workstation answers with 40 KB.
+        c = TcpConversation(self.w, "149.28.40.80", 41234, "10.0.0.19", 8443, t0 + 300, rtt=0.06, rng=rng)
+        c.handshake()
+        c.send(0, tls_client_hello("10.0.0.19", BROWSER_CIPHERS, BROWSER_EXTS, rng=rng))
+        c.send(1, tls_server_hello(rng) + tls_app_data(rng, 40_000))
+        c.close()
+        # 5. Data in a web address: an "ad pixel" with 1.5 KB of it in the query.
+        self.dns_lookup("10.0.0.21", t0 + 399.9, "pixel.ad-metrics.net", "45.63.21.63")
+        c = TcpConversation(self.w, "10.0.0.21", self.eport("10.0.0.21"), "45.63.21.63", 80, t0 + 400, rtt=0.03, rng=rng)
+        c.handshake()
+        c.send(0, b"GET /p.gif?u=" + base64.urlsafe_b64encode(rng.randbytes(1125)) + b" HTTP/1.1\r\n"
+                  b"Host: pixel.ad-metrics.net\r\nUser-Agent: Mozilla/5.0\r\n\r\n")
+        c.send(1, b"HTTP/1.1 204 No Content\r\n\r\n")
         c.close()
 
     def http_keepalive_beacon(self, client="10.0.0.52", server="198.51.100.7", period=15.0, duration=600):
