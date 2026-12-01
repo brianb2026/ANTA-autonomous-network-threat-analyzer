@@ -23,6 +23,7 @@ import math
 from collections import defaultdict
 
 from . import netmap
+from .features import registered_domain
 
 LOCAL = {"private", "link-local", "cgnat", "loopback", "multicast", "broadcast", "unspecified"}
 DEVICE = {"private", "link-local", "cgnat"}
@@ -50,7 +51,7 @@ def _merge(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
     return [(a, b) for a, b in out]
 
 
-def _dns_room(name: str) -> int:
+def dns_room(name: str) -> int:
     """Bytes of a looked-up name that a sender could choose: everything before its last two labels."""
     labels = name.rstrip(".").split(".")
     return max(0, len(".".join(labels[:-2]))) if len(labels) > 2 else 0
@@ -61,6 +62,28 @@ def _outside_filter(ip: str) -> str:
         return f"ipv6.src == {ip} && !(ipv6.dst == fe80::/10 || ipv6.dst == fc00::/7 || ipv6.dst == ff00::/8)"
     return (f"ip.src == {ip} && !(ip.dst == 10.0.0.0/8 || ip.dst == 172.16.0.0/12 || ip.dst == 192.168.0.0/16 || "
             "ip.dst == 100.64.0.0/10 || ip.dst == 169.254.0.0/16 || ip.dst == 224.0.0.0/4 || ip.dst == 255.255.255.255)")
+
+
+def dest_name(s: dict) -> str:
+    """The server name a connection (or flow-log line) gives (TLS server name, HTTP Host), or ""."""
+    name = str((s.get("tls") or {}).get("sni") or next((h.get("host") for h in s.get("http") or [] if h.get("host")), ""))
+    name = name.strip().lower()
+    if name.startswith("["):  # ([2001:db8::1]:8080)
+        name = name[1:].split("]")[0]
+    elif name.count(":") == 1:  # (example.com:8080)
+        name = name.split(":")[0]
+    return name[:253]
+
+
+def add_to(to: dict, where: str, n: int, encrypted: bool, via: str = "") -> None:
+    """Count `n` bytes toward one destination in a device's "to" table (capped)."""
+    t = to.get(where)
+    if t is None and len(to) < 2000:
+        t = to[where] = {"to": where, "bytes": 0, "encrypted": 0, "connections": 0, "via": via}
+    if t is not None:
+        t["bytes"] += n
+        t["encrypted"] += n if encrypted else 0
+        t["connections"] += 1
 
 
 def certify(sessions: list[dict], icmp: list[tuple], other: list[tuple], used: dict, span: tuple[float, float] | None,
@@ -88,7 +111,7 @@ def certify(sessions: list[dict], icmp: list[tuple], other: list[tuple], used: d
             if len(dev) >= MAX_DEVICES:
                 return None
             x = dev[ip] = {"ip": ip, "connections": 0, "packets": 0, "open": 0, "encrypted": 0, "icmp": 0, "other": 0,
-                           "bits": defaultdict(int), "spans": []}
+                           "bits": defaultdict(int), "spans": [], "to": {}}
         return x
 
     urgent_free = not used.get("urgent")
@@ -127,6 +150,9 @@ def certify(sessions: list[dict], icmp: list[tuple], other: list[tuple], used: d
             x["open"] += payload
             if enc:
                 x["encrypted"] += payload
+            # Where it went: the server's name when the device opened the connection (an incoming one
+            # names the device itself), else the address at the other end.
+            add_to(x["to"], (dest_name(s) if opener else "") or peer, payload, enc)
             b = x["bits"]
             b["ip6_flow" if ":" in me else "ip4_id"] += pk * ROOM["ip6_flow" if ":" in me else "ip4_id"][0]
             if tcp:
@@ -146,8 +172,10 @@ def certify(sessions: list[dict], icmp: list[tuple], other: list[tuple], used: d
             x = d(src)
             if x is None:
                 continue
-            x[key] += max(0, int(length) - (62 if ":" in src else 42))  # (the headers before the payload)
-            x["open"] += max(0, int(length) - (62 if ":" in src else 42))
+            n = max(0, int(length) - (62 if ":" in src else 42))  # (the headers before the payload)
+            x[key] += n
+            x["open"] += n
+            add_to(x["to"], dst, n, False, key)
             x["packets"] += 1
             x["bits"]["ip6_flow" if ":" in src else "ip4_id"] += ROOM["ip6_flow" if ":" in src else "ip4_id"][0]
             x["bits"]["timing"] += 1
@@ -165,7 +193,11 @@ def certify(sessions: list[dict], icmp: list[tuple], other: list[tuple], used: d
     for ip in sorted(seen_local | set(dev)):
         x = dev.get(ip) or {"ip": ip, "connections": 0, "packets": 0, "open": 0, "encrypted": 0, "icmp": 0, "other": 0,
                             "bits": {}, "spans": []}
-        dns_bytes = sum(_dns_room(n) for n in names.get(ip, ()))
+        dns_bytes = sum(dns_room(n) for n in names.get(ip, ()))
+        to = dict(x.get("to") or {})
+        for n in names.get(ip, ()):  # (data can leave in the names themselves: the resolver passes them on)
+            if dns_room(n):
+                add_to(to, registered_domain(n), dns_room(n), False, "name lookups")
         room_bits = sum(x["bits"].values())
         quiet = []
         prev = first
@@ -181,8 +213,19 @@ def certify(sessions: list[dict], icmp: list[tuple], other: list[tuple], used: d
             "room_parts": {k: math.ceil(v / 8) for k, v in sorted(x["bits"].items(), key=lambda kv: -kv[1]) if v},
             "silent": x["packets"] == 0 and not names.get(ip), "quiet": quiet[:3],
             "quiet_seconds": sum(q["seconds"] for q in quiet),
+            "to": list(to.values()),  # (ordered below, once every device's destinations are known)
             "filter": _outside_filter(ip),
         })
+    # Where each device's data went, those no other device here uses first: a small leak goes somewhere
+    # only one device talks to, while everyday traffic goes where many do, and would bury it by size.
+    users: dict[str, int] = defaultdict(int)
+    for r in devices:
+        for t in r["to"]:
+            users[t["to"]] += 1
+    for r in devices:
+        for t in r["to"]:
+            t["devices"] = users[t["to"]]
+        r["to"] = sorted(r["to"], key=lambda t: (t["devices"] > 1, -t["bytes"]))[:8]
     devices.sort(key=lambda r: (r["silent"], -r["room"], -r["open"], r["ip"]))
     talkers = [r for r in devices if not r["silent"]]
     total_room = sum(r["room"] for r in devices)

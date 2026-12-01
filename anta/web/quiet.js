@@ -4,6 +4,12 @@
 // textContent only.
 "use strict";
 
+// A destination as the "Where it went" columns show it: how it was reached, and whether only this device went there.
+function whereWent(t) {
+  const notes = [t.via, t.devices === 1 ? "only this device" : ""].filter(Boolean);
+  return notes.length ? `${t.to} (${notes.join(", ")})` : t.to;
+}
+
 function quietWhen(t) {
   return new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
@@ -80,6 +86,7 @@ TOOLS.quiet = (box) => {
     { label: "Names looked up", type: "num", get: (r) => r.dns_names },
     { label: "In DNS names", type: "bytes", get: (r) => r.dns_bytes },
     { label: "Room to hide (at most)", type: "bytes", get: (r) => r.room },
+    { label: "Where it went", type: "text", get: (r) => (r.to || []).slice(0, 3).map(whereWent).join(", ") || "—" },
     { label: "Longest quiet", type: "text", get: (r) => (r.silent ? "the whole time"
       : r.quiet.length ? `${quietDur(r.quiet[0].seconds)} from ${quietWhen(r.quiet[0].from)}` : "—") },
   ], d.devices, { onRow: (e, r) => quietMenu(e, r), defaultSort: { col: 6, dir: -1 } });

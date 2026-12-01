@@ -1,0 +1,225 @@
+"""The flow log as evidence: chained lines, heartbeats, and "what left between these times"
+(flowlog.py, ledger.py)."""
+import asyncio
+import datetime
+import hashlib
+import json
+import struct
+
+import pytest
+
+from anta import flowlog, ledger, quiet, seal
+from test_inventory import session
+from test_server import AUTH, make_client
+
+T = 1_790_000_000.0  # (2026-09-21 UTC)
+
+
+@pytest.fixture(autouse=True)
+def written_at_t(monkeypatch):
+    """Lines are filed by the day they're written: write them on T's day."""
+    monkeypatch.setattr(flowlog, "_now", lambda: T)
+
+
+def log_of(tmp_path, n=5, beats=True):
+    log = flowlog.FlowLog(str(tmp_path / "flows"))
+    for i in range(n):
+        log.write(session(src="10.0.0.5", dst="198.51.100.66", start=T + i * 60, end=T + i * 60 + 5, flow_id=i,
+                          app="tls", tls={"sni": "files.example"}))
+    if beats:
+        for k in range(13):
+            log.heartbeat(T + k * flowlog.HEARTBEAT)
+    log.close()
+    return log, tmp_path / "flows" / "flows-2026-09-21.jsonl"
+
+
+def test_an_intact_log_and_its_answer(tmp_path):
+    log, _ = log_of(tmp_path)
+    r = ledger.answer(log.dir, T - 1, T + 3600)
+    assert r["chain"]["intact"] and r["chain"]["lines"] == 18 and r["chain"]["head"]["n"] == 18
+    d = r["devices"][0]
+    assert (d["ip"], d["sent"], d["encrypted"], d["connections"]) == ("10.0.0.5", 5 * 1500, 5 * 1500, 5)
+    assert d["to"][0]["to"] == "files.example" and r["largest"][0]["bytes"] == 1500
+    assert r["heartbeats"] == 13 and r["coverage"] == 1.0 and not r["gaps"] and r["missed_packets"] == 0
+    # A new FlowLog (a restart) continues the chain.
+    log2 = flowlog.FlowLog(log.dir)
+    log2.write(session(start=T + 900, end=T + 905))
+    log2.close()
+    assert ledger.verify(log.dir)["intact"] and ledger.verify(log.dir)["head"]["n"] == 19
+
+
+def test_edits_deletions_and_forgeries_show(tmp_path):
+    log, path = log_of(tmp_path, beats=False)
+    lines = path.read_text().splitlines()
+    path.write_text("\n".join(lines[:1] + [lines[1].replace('"orig_bytes":1500', '"orig_bytes":15')] + lines[2:]) + "\n")
+    v = ledger.verify(log.dir)
+    assert not v["intact"] and v["problems"][0]["what"].startswith("this line was changed") and v["missing"] == []
+    # Deleting a line leaves a hole in the numbers.
+    path.write_text("\n".join(lines[:2] + lines[3:]) + "\n")
+    v = ledger.verify(log.dir)
+    assert v["missing"] == [[3, 3]] and not v["intact"]
+    # Rewriting a line with a fresh hash breaks the link to the next one.
+    body = json.loads(lines[1].rsplit(',"h":', 1)[0] + "}")
+    body["orig_bytes"] = 15
+    text = json.dumps(body, separators=(",", ":"))
+    forged = f'{text[:-1]},"h":"{hashlib.sha256(text.encode()).hexdigest()}"}}'
+    path.write_text("\n".join(lines[:1] + [forged] + lines[2:]) + "\n")
+    v = ledger.verify(log.dir)
+    assert not v["intact"] and "doesn't follow" in v["problems"][0]["what"]
+
+
+def test_gaps_in_recording_and_unsealed_lines(tmp_path):
+    log = flowlog.FlowLog(str(tmp_path / "flows"))
+    for k in list(range(4)) + list(range(10, 13)):  # (no heartbeats from 15 to 50 minutes in)
+        log.heartbeat(T + k * flowlog.HEARTBEAT)
+    log.close()
+    path = tmp_path / "flows" / "flows-2026-09-21.jsonl"
+    path.write_text('{"ts":1790000000.0,"src":"10.0.0.9","dst":"203.0.113.1","orig_bytes":5}\n' + path.read_text())
+    r = ledger.answer(log.dir, T, T + 3600)
+    assert [(g["from"] - T, g["to"] - T) for g in r["gaps"]] == [(900.0, 3000.0)]
+    assert r["chain"]["unsealed"] == 1 and r["chain"]["intact"] and round(r["coverage"], 3) == round(1 - 2100 / 3600, 3)
+    assert [(g["from"] - T, g["to"] - T) for g in ledger.answer(log.dir, T, T + 5000)["gaps"]][-1] == (3600.0, 5000.0)
+
+
+def test_retention_keeps_the_chain_intact(tmp_path, monkeypatch):
+    # A connection from before midnight is written after midnight, among the next day's lines.
+    day1 = datetime.datetime(2026, 9, 1, 23, 50, tzinfo=datetime.timezone.utc).timestamp()
+    log = flowlog.FlowLog(str(tmp_path / "flows"), days=30)
+    monkeypatch.setattr(flowlog, "_now", lambda: day1 - 30)
+    log.write(session(start=day1 - 60, end=day1 - 30))
+    monkeypatch.setattr(flowlog, "_now", lambda: day1 + 1800)  # (00:20 the next day)
+    for k, start in enumerate((day1 + 900, day1, day1 + 1200)):  # (00:05, then 23:50 the day before, then 00:10)
+        log.write(session(start=start, end=day1 + 1700, flow_id=k))
+    log.close()
+    assert [f["name"] for f in log.files()] == ["flows-2026-09-01.jsonl", "flows-2026-09-02.jsonl"]
+    log.prune(today=datetime.date(2026, 10, 2))  # (the first day passes the 30-day retention)
+    v = ledger.verify(log.dir)
+    assert v["intact"] and v["starts_at"] == 2 and not v["missing"]
+
+
+def test_a_power_cut_mid_line(tmp_path):
+    log, path = log_of(tmp_path, n=2, beats=False)
+    with open(path, "a") as fh:
+        fh.write('{"ts":1790000000.0,"uid":"F9-00')  # (the power went mid-write)
+    log2 = flowlog.FlowLog(log.dir)
+    log2.write(session(start=T + 600, end=T + 605))
+    log2.close()
+    v = ledger.verify(log.dir)
+    assert v["intact"] and v["cut"] == 1 and v["head"]["n"] == 3
+    assert json.loads(path.read_text().splitlines()[-1])["n"] == 3  # (the new line is whole, on its own line)
+
+
+def test_replayed_lines_and_dropped_packets(tmp_path):
+    log = flowlog.FlowLog(str(tmp_path / "flows"))
+    log.write(session(start=T + 10, end=T + 15), replayed=True)  # (from a capture file opened later)
+    for k, dropped in enumerate((0, 10, 25, 5)):  # (the count restarts with a new capture)
+        log.heartbeat(T + k * flowlog.HEARTBEAT, dropped)
+    log.close()
+    r = ledger.answer(log.dir, T, T + 900)
+    assert r["devices"] == [] and r["missed_packets"] == 10 + 15 + 5 and r["chain"]["intact"]
+
+
+def test_heartbeats_need_a_running_engine(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+
+    async def go():
+        dash, c = await make_client()
+        try:
+            class Live:
+                state = {"mode": "live", "state": "running"}
+            dash.sessions = Live()
+            now = __import__("time").time()
+            dash.analyzer.engine_stats = {"ts": now - 2}
+            fresh = dash._capturing()
+            dash.analyzer.engine_stats = {"ts": now - 600}  # (the engine stopped reporting: killed or stalled)
+            stalled = dash._capturing()
+            Live.state = {"mode": "live", "state": "authorizing"}
+            dash.analyzer.engine_stats = {"ts": now - 2}
+            return fresh, stalled, dash._capturing()
+        finally:
+            await c.close()
+    assert asyncio.run(go()) == (True, False, False)
+
+
+def test_the_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+
+    async def go():
+        dash, c = await make_client()
+        try:
+            dash.flowlog.write(session(start=T, end=T + 5))
+            bad = await c.get("/api/ledger?from=x", headers=AUTH)
+            assert bad.status == 400
+            return await (await c.get(f"/api/ledger?from={T - 10}&to={T + 600}", headers=AUTH)).json()
+        finally:
+            await c.close()
+    r = asyncio.run(go())
+    assert r["chain"]["intact"] and r["devices"][0]["sent"] == 1500 and r["recording"] is False
+
+
+def test_destination_names():
+    def name(host):
+        return quiet.dest_name({"http": [{"host": host}]})
+    assert name("Files.Example.com:8080") == "files.example.com" and name("[2001:db8::1]:8080") == "2001:db8::1"
+    assert name("2001:db8::1") == "2001:db8::1" and quiet.dest_name({"tls": {"sni": "x.example"}}) == "x.example"
+
+
+def test_a_section_header_claiming_too_much(tmp_path):
+    path = tmp_path / "huge.pcapng"
+    path.write_bytes(struct.pack("<II", seal.PCAPNG_SHB, 0x7FFFFFF0) + b"\x4d\x3c\x2b\x1a" + bytes(64))
+    w = seal.walk(str(path))
+    assert "bad_block" in w.issues and w.sections == 0
+
+
+def test_the_server_writes_heartbeats_only_while_capturing(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(flowlog, "HEARTBEAT", 0.05)
+    monkeypatch.setattr(flowlog, "_now", __import__("time").time)
+
+    async def go():
+        dash, c = await make_client()
+        task = asyncio.create_task(dash.flusher())
+        try:
+            class Live:
+                state = {"mode": "live", "state": "running"}
+            dash.sessions = Live()
+            now = __import__("time").time
+            dash.analyzer.engine_stats = {"ts": now(), "kernel_dropped": 7, "if_dropped": 1}
+            await asyncio.sleep(0.6)
+            dash.analyzer.engine_stats = {"ts": now() - 600}  # (the engine went quiet)
+            await asyncio.sleep(0.1)
+            dash.flowlog.flush()
+            before = ledger.verify(dash.flowlog.dir)["lines"]
+            await asyncio.sleep(0.6)
+            dash.flowlog.flush()
+            return dash.flowlog.dir, before, ledger.verify(dash.flowlog.dir)["lines"]
+        finally:
+            task.cancel()
+            await c.close()
+    directory, before, after = asyncio.run(go())
+    beats = [json.loads(line) for f in sorted((tmp_path / "data" / "flows").iterdir()) for line in f.read_text().splitlines()]
+    assert before >= 2 and after == before and all(b["type"] == "heartbeat" and b["dropped"] == 8 for b in beats)
+    assert ledger.verify(directory)["intact"]
+
+
+def test_the_server_marks_lines_from_opened_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+
+    async def go():
+        dash, c = await make_client()
+        try:
+            class Sessions:
+                state = {"mode": "file"}
+            dash.sessions = Sessions()
+            dash.settings["flowlog_files"] = True
+            dash._log_flow(session(start=T, end=T + 5))
+            Sessions.state = {"mode": "live"}
+            dash._log_flow(session(start=T + 10, end=T + 15, flow_id=2))
+            dash.flowlog.flush()
+            return dash.flowlog.dir
+        finally:
+            await c.close()
+    directory = asyncio.run(go())
+    lines = [json.loads(x) for x in (tmp_path / "data" / "flows" / "flows-2026-09-21.jsonl").read_text().splitlines()]
+    assert [x.get("replayed") for x in lines] == [True, None]
+    assert ledger.answer(directory, T - 1, T + 60)["devices"][0]["connections"] == 1  # (only the live one counts)
