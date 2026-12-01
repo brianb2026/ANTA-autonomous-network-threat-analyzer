@@ -428,3 +428,7 @@ Each record is one JSON object: a ZeroMQ message, or one line on stdout/Unix soc
 - **Feeds are only as fresh as the last Update,** and abuse.ch stopped updating SSLBL's JA3 list in 2021. Matching uses what ANTA parses from each session (as for the indicator sweep).
 - **Baselines need history.** A host is judged only after six minutes of its own traffic, so short captures and the first minutes of a live capture raise no baseline alerts.
 - **A second Active Directory capture (73,779 frames)** matches Wireshark on 73,756 rows in two-pass and 73,763 in single-pass view. The rest are QUIC packets Wireshark decrypts and ANTA shows as protected payload, TLS records Wireshark labels "Ignored Unknown Record" after a gap, and a trailing separator Wireshark leaves after some SAMR calls.
+
+## License
+
+ANTA is free software under the [GNU Affero General Public License v3.0](LICENSE): you may use, change and share it, and if you distribute a changed version or run one as a service for others, you must publish your changes under the same license.
