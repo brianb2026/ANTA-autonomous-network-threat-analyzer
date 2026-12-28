@@ -254,13 +254,22 @@ def history(directory: str) -> list[dict]:
         if isinstance(data, list) else []
 
 
+def clean_site(name: str) -> str:
+    """A site or client name as typed: no control characters, at most 80 characters."""
+    return re.sub(r"[\x00-\x1f\x7f]", "", name).strip()[:80]
+
+
 def remember(directory: str, r: dict) -> list[dict]:
     """Keep a network checkup's findings to compare later ones with: one entry per recording (the
-    same report made again replaces it), the newest recordings kept. Returns them all."""
+    same report made again replaces it), the newest recordings kept. Returns them all. A report
+    whose site is None takes the site its recording was given before."""
     rows = history(directory)
-    if r["kind"] != "network" or not r.get("fingerprint"):
+    mine = (r.get("fingerprint") or "")[:16]
+    if r.get("site") is None:
+        r["site"] = str(next((h.get("site") for h in rows if h["id"] == mine), "") or "") if mine else ""
+    if r["kind"] != "network" or not mine:
         return rows
-    entry = {"id": r["fingerprint"][:16], "first": r["first"], "last": r["last"], "generated": r["generated"],
+    entry = {"id": mine, "first": r["first"], "last": r["last"], "generated": r["generated"], "site": r["site"],
              "names": r["names"], "findings": [{k: f[k] for k in ("kind", "priority", "label", "what", "devices")}
                                                for f in r["findings"]]}
     rows = sorted([h for h in rows if h["id"] != entry["id"]] + [entry], key=lambda h: -float(h.get("first") or 0))[:KEEP]
@@ -343,7 +352,8 @@ def _table(head: list[str], rows: list[list[str]]) -> str:
 def render(r: dict) -> str:
     """The report as one self-contained HTML page (print it to PDF from any browser)."""
     e = html.escape
-    title = f"Device report: {r['device']}" if r["kind"] == "device" else "Network checkup"
+    title = (f"Device report: {r['device']}" if r["kind"] == "device" else "Network checkup") + \
+        (f": {r['site']}" if r.get("site") else "")
     out = [f"<!doctype html><html lang=en><head><meta charset=utf-8><title>{e(title)}</title><style>{CSS}</style></head><body>",
            f"<h1>{e(title)}</h1><p class=muted>{e(', '.join(r['names']))} · "
            f"recorded {_when(r['first'])} to {_when(r['last'])} · "
@@ -412,5 +422,5 @@ def render(r: dict) -> str:
 
 
 def file_name(r: dict) -> str:
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", r["device"] or "network")
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", "_".join(x for x in (r.get("site"), r["device"] or "network") if x))
     return f"{'device_report' if r['kind'] == 'device' else 'network_checkup'}_{stem}.html"

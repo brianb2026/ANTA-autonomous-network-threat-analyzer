@@ -4,13 +4,14 @@
 // value escaped), saved as a self-contained file that prints to PDF from any browser.
 "use strict";
 
-const ckView = { device: "", since: "" };
+const ckView = { device: "", since: "", site: null };
 
 TOOLS.checkup = (box) => {
   const all = invGet("checkup", "/api/checkup");
   const q = new URLSearchParams();
   if (ckView.device) q.set("device", ckView.device);
   if (ckView.since) q.set("since", ckView.since);
+  if (ckView.site !== null) q.set("site", ckView.site);
   const slot = q.toString() ? invGet(`checkup:${q}`, `/api/checkup?${q}`) : all;
   box.append(el("p", { class: "tool-note" }, "One report to hand over: for an IT client, the whole network's fix list, devices "
     + "and what left the network; for a device's maker, one device's findings with evidence toward ETSI EN 303 645. Every "
@@ -24,10 +25,16 @@ TOOLS.checkup = (box) => {
   }
   pick.value = ckView.device;
   pick.addEventListener("change", () => { ckView.device = pick.value; RX.rerender(); });
+  const site = el("input", { type: "text", maxlength: "80", placeholder: "e.g. Acme Dental, main office", size: "24" });
+  site.value = ckView.site ?? ((all.data && all.data.report.site) || "");
+  site.addEventListener("change", () => { ckView.site = site.value.trim(); ckView.since = ""; RX.rerender(); });
+  const sl = el("label", { class: "small" }, "Site or client ");
+  sl.append(site);
+  bar.append(sl);
   const lab = el("label", { class: "small" }, "Report on ");
   lab.append(pick);
   bar.append(lab);
-  const earlier = (all.data && all.data.history) || [];
+  const earlier = ((slot.data || all.data) || {}).history || [];  // (the newest answer: the site may have just changed)
   if (earlier.length) {  // (earlier checkups ANTA kept: their findings only)
     const cmp = el("select");
     cmp.append(el("option", { value: "" }, "Don't compare"));

@@ -175,3 +175,34 @@ def test_compared_with_an_earlier_checkup(engine, tmp_path, monkeypatch):
     kept = json.load(open(path))
     assert len(kept) == 2 and set(kept[0]["findings"][0]) == {"kind", "priority", "label", "what", "devices"}
     assert os.stat(path).st_mode & 0o777 == 0o600
+
+
+def test_sites_keep_clients_apart(engine, tmp_path, monkeypatch):
+    """A recording named for a site keeps that name; comparing offers only that site's earlier
+    checkups, so two clients' offices are never compared."""
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+    lab = samples.hygiene_lab()
+    paths = {}
+    for name, shift in (("acme-march", 0), ("bolt-march", 3600), ("acme-april", 86400 * 30)):
+        paths[name] = tmp_path / f"{name}.pcap"
+        samples.write_pcap(str(paths[name]), [(ts + shift, f) for ts, f in lab])
+
+    async def go():
+        dash, c = await make_client()
+        try:
+            async def report(name, site=None):
+                dash.packets.reset(str(paths[name]))
+                q = "" if site is None else "?site=" + site
+                return await (await c.get(f"/api/checkup{q}", headers=AUTH)).json()
+            await report("acme-march", "Acme%20Dental")
+            await report("bolt-march", "Bolt%20Law%0A")
+            april = await report("acme-april", "acme dental")
+            again = await report("acme-march")  # (no site given: it keeps the one it had)
+            return april, again
+        finally:
+            await c.close()
+    april, again = asyncio.run(go())
+    assert [h["site"] for h in april["history"]] == ["Acme Dental"]
+    assert again["report"]["site"] == "Acme Dental" and "Network checkup: Acme Dental" in again["html"]
+    assert again["file_name"] == "network_checkup_Acme_Dental_network.html"
+    assert checkup.clean_site(" Bolt\x00 Law\n" + "x" * 99) == ("Bolt Law" + "x" * 99)[:80]

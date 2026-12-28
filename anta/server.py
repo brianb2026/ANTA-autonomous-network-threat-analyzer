@@ -1983,31 +1983,41 @@ class Dashboard:
         since = request.query.get("since") or ""
         if since and not re.fullmatch(r"[0-9a-f]{16}", since):
             return json_response({"error": "since must name an earlier checkup"}, status=400)
+        site = checkup.clean_site(request.query["site"]) if "site" in request.query else None
         try:
-            sessions = await self._sessions_in(request)
-            rows = await self._asset_rows(self._scope(request.query.get("scope")))
-            sw = await self._software(sessions)
-            q = await self._quiet(request)
-            try:
-                sealed = await self._seal_report()
-            except PacketError:
-                sealed = None  # (a live capture with nothing recorded yet: no file to fingerprint)
+            return json_response(await self._checkup(request, device, since, site))
         except PacketError as exc:
             return json_response({"error": str(exc)}, status=exc.status)
+        except LookupError:
+            return json_response({"error": "that earlier checkup isn't kept any more"}, status=404)
+
+    async def _checkup(self, request, device: str | None = None, since: str = "", site: str | None = None) -> dict:
+        """A checkup report as the endpoint returns it (also made on a schedule: _auto_checkup).
+        `site` None keeps the name the recording was given before."""
+        sessions = await self._sessions_in(request)
+        rows = await self._asset_rows(self._scope(request.query.get("scope")))
+        sw = await self._software(sessions)
+        q = await self._quiet(request)
+        try:
+            sealed = await self._seal_report()
+        except PacketError:
+            sealed = None  # (a live capture with nothing recorded yet: no file to fingerprint)
         loop = asyncio.get_running_loop()
         lg = await loop.run_in_executor(None, logins.report, sessions)
         r = await loop.run_in_executor(None, checkup.build, rows, sw, lg, q, sealed, list(self.analyzer.alerts.values()), device,
                                    sessions)
+        r["site"] = site
         past = await loop.run_in_executor(None, checkup.remember, self.prefs_dir, r)
         if since:
             earlier = next((h for h in past if h["id"] == since), None)
             if earlier is None:
-                return json_response({"error": "that earlier checkup isn't kept any more"}, status=404)
+                raise LookupError(since)
             r["since"] = checkup.compare(r, earlier)
         mine = (r.get("fingerprint") or "")[:16]
-        return json_response({"report": r, "html": checkup.render(r), "file_name": checkup.file_name(r),
-                              "history": [{"id": h["id"], "first": h.get("first"), "names": h.get("names") or [],
-                                           "findings": len(h["findings"])} for h in past if h["id"] != mine]})
+        same = [h for h in past if h["id"] != mine and (not r["site"] or str(h.get("site") or "").lower() == r["site"].lower())]
+        return {"report": r, "html": checkup.render(r), "file_name": checkup.file_name(r),
+                "history": [{"id": h["id"], "first": h.get("first"), "names": h.get("names") or [], "site": h.get("site") or "",
+                             "findings": len(h["findings"])} for h in same]}
 
     async def software_list(self, request: web.Request) -> web.Response:
         """Installed software read from the outside (software.py): each device's programs and
