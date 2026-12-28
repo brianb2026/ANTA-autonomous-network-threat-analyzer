@@ -244,3 +244,48 @@ def test_first_time_destinations(tmp_path):
     # With nothing recorded before the stretch, nothing can be called new.
     r = ledger.answer(log.dir, T - day - 1, T + 3600)
     assert r["since"] is None and r["first_time"] == [] and not any(t["new"] for d in r["devices"] for t in d["to"])
+
+
+def test_the_daily_fingerprint_in_a_folder(tmp_path, monkeypatch):
+    """The newest line's hash goes into a file in a folder the user chose, once a day and only when
+    something new was written; a log that isn't intact says so there. The folder must exist."""
+    import os
+    log, path = log_of(tmp_path, n=2, beats=False)
+    keep = tmp_path / "usb"
+    keep.mkdir()
+    first = ledger.anchor(log.dir, str(keep))
+    assert first["n"] == 2 and ledger.anchor(log.dir, str(keep)) is None  # (nothing new: nothing added)
+    log2 = flowlog.FlowLog(log.dir)
+    log2.write(session(start=T + 600, end=T + 605))
+    log2.close()
+    assert ledger.anchor(log.dir, str(keep))["n"] == 3
+    path.write_text(path.read_text().replace('"orig_bytes":1500', '"orig_bytes":15', 1))
+    log3 = flowlog.FlowLog(log.dir)
+    log3.write(session(start=T + 700, end=T + 705))
+    log3.close()
+    ledger.anchor(log.dir, str(keep))
+    lines = (keep / ledger.ANCHOR).read_text().splitlines()
+    assert [ln.split("line ")[1].split(":")[0] for ln in lines] == ["2", "3", "4"]
+    assert "not intact" in lines[-1] and "not intact" not in lines[1] and first["h"] in lines[0]
+
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+
+    async def go():
+        dash, c = await make_client()
+        try:
+            dash.flowlog.write(session(start=T, end=T + 5))
+            missing = (await c.put("/api/settings", headers=AUTH, json={"settings": {"anchor_dir": str(tmp_path / "nope")}})).status
+            ok = await (await c.put("/api/settings", headers=AUTH, json={"settings": {"anchor_dir": str(keep)}})).json()
+            (keep / ledger.ANCHOR).unlink()
+            written = await (await c.post("/api/ledger/anchor", headers=AUTH, json={})).json()
+            dash.flowlog.write(session(start=T + 9, end=T + 15, flow_id=2))
+            fresh = await dash._anchor()  # (written less than a day ago: not again yet)
+            old = __import__("time").time() - 2 * 86400
+            os.utime(keep / ledger.ANCHOR, (old, old))
+            due = await dash._anchor()
+            return missing, ok["settings"]["anchor_dir"], written, fresh, due
+        finally:
+            await c.close()
+    missing, saved, written, fresh, due = asyncio.run(go())
+    assert missing == 400 and saved == str(keep) and written["written"]["n"] == 1 and written["error"] == ""
+    assert fresh is None and due["n"] == 2

@@ -29,6 +29,7 @@ from .features import registered_domain
 from .quiet import DEVICE, ENCRYPTED_APPS, LOCAL, add_to, dest_name, dns_room
 
 LINE = re.compile(r'^(.*),"h":"([0-9a-f]{64})"\}$')
+ANCHOR = "ANTA flow log fingerprints.txt"  # in a folder the user chose, off this computer
 _cache: dict[str, tuple] = {}  # file path -> ((size, mtime), its chain summary)
 _cache_lock = threading.Lock()
 
@@ -115,6 +116,31 @@ def verify(directory: str) -> dict:
             "cut": cut,
             "lines": sum(r[2] - r[0] + 1 for r in runs), "starts_at": runs[0][0] if runs else None,
             "head": {"n": head[2], "h": head[3], "file": head[4]} if head else None}
+
+
+def anchor(directory: str, folder: str) -> dict | None:
+    """Add the log's newest line and its hash to a file in `folder` (a synced or removable folder):
+    kept off this computer, it later proves nothing written before then was changed, even by someone
+    who rewrote the whole log. Nothing is added when no line was written since the last one."""
+    v = verify(directory)
+    head = v["head"]
+    if not head:
+        return None
+    path = os.path.join(folder, ANCHOR)
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, os.fstat(fh.fileno()).st_size - 4096))
+            done = re.findall(rb"line (\d+):", fh.read())
+    except FileNotFoundError:
+        done = []
+    if done and int(done[-1]) == head["n"]:
+        return None
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    line = f"{stamp}  ANTA flow log, line {head['n']}: SHA-256 {head['h']}" + \
+        ("" if v["intact"] else "  (the log was not intact when this was written)") + "\n"
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(line)
+    return {"n": head["n"], "h": head["h"], "file": path, "line": line.strip()}
 
 
 def span(directory: str) -> tuple[float | None, float | None]:

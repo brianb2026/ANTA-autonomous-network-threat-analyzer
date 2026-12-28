@@ -126,6 +126,7 @@ class Dashboard:
             self.flowlog.prune()
         # The demo's own flow log: it records like a live capture, apart from the real one, fresh each run.
         self.demolog = flowlog.FlowLog(os.path.join(self.prefs_dir, "demo-flows"))
+        self.anchor_error = ""  # (why the flow log's hash couldn't be written to the chosen folder)
         self._demo_beat = 0.0
         self.analyzer.intel = self.intel
         self.analyzer.geo = self.geo
@@ -293,9 +294,12 @@ class Dashboard:
 
     async def flusher(self) -> None:
         """Coalesce alert updates so a busy channel doesn't flood the browser."""
-        last_summary = last_beat = 0.0
+        last_summary = last_beat = last_anchor = 0.0
         while True:
             await asyncio.sleep(0.25)
+            if self.settings["anchor_dir"] and time.time() - last_anchor >= flowlog.HEARTBEAT:
+                last_anchor = time.time()
+                await self._anchor()
             if self._capturing() and self.settings["flowlog_live"] and time.time() - last_beat >= flowlog.HEARTBEAT:
                 last_beat = time.time()  # (the flow log shows the recorder was running: ledger.py)
                 es = self.analyzer.engine_stats
@@ -1949,6 +1953,36 @@ class Dashboard:
         result["scoped"] = bool(scope)
         return result
 
+    async def _anchor(self, force: bool = False) -> dict | None:
+        """The flow log's newest hash into the chosen folder, once a day (or now, with force)."""
+        path = os.path.join(self.settings["anchor_dir"], ledger.ANCHOR)
+        with contextlib.suppress(OSError):
+            if not force and time.time() - os.stat(path).st_mtime < 86400:
+                return None
+        self.flowlog.flush()
+        try:
+            done = await asyncio.get_running_loop().run_in_executor(None, ledger.anchor, self.flowlog.dir,
+                                                                    self.settings["anchor_dir"])
+            self.anchor_error = ""
+            return done
+        except OSError as exc:
+            self.anchor_error = f"couldn't write to the folder: {exc.strerror or exc}"
+            print(f"anta: flow log fingerprint: {exc}", file=sys.stderr)
+            return None
+
+    async def anchor_now(self, request: web.Request) -> web.Response:
+        if not self.settings["anchor_dir"]:
+            return json_response({"error": "choose a folder first"}, status=400)
+        done = await self._anchor(force=True)
+        return json_response({"written": done, "error": self.anchor_error})
+
+    async def native_choose_folder(self, request: web.Request) -> web.Response:
+        """The system's folder chooser (for where the flow log's hash is kept)."""
+        if self.native is None:
+            return json_response({"error": "not running in the desktop app"}, status=404)
+        path = await asyncio.get_running_loop().run_in_executor(None, self.native.choose_folder)
+        return json_response({"path": path or None})
+
     async def ledger_get(self, request: web.Request) -> web.Response:
         """The recorded history (ledger.py): what left the network between ?from= and ?to= (epoch
         seconds; the last 24 hours by default), whether the flow log is intact, and whether the
@@ -1970,6 +2004,7 @@ class Dashboard:
         result["recording"] = self._capturing() and bool(self.settings["flowlog_live"])
         result["demo"] = demo
         result["dir"] = log.dir
+        result["anchor"] = {"dir": self.settings["anchor_dir"], "error": self.anchor_error, "file": ledger.ANCHOR}
         return json_response(result)
 
     async def checkup_get(self, request: web.Request) -> web.Response:
@@ -2482,8 +2517,14 @@ class Dashboard:
 
     async def put_settings(self, request: web.Request) -> web.Response:
         body = await self._body(request)
+        changes = dict(body.get("settings") or {})
+        if isinstance(changes.get("anchor_dir"), str) and changes["anchor_dir"].strip():
+            folder = os.path.abspath(os.path.expanduser(changes["anchor_dir"].strip()))
+            if not os.path.isdir(folder):
+                return json_response({"error": "that folder doesn't exist"}, status=400)
+            changes["anchor_dir"] = folder
         try:
-            self.settings = settings.save({**self.settings, **(body.get("settings") or {})})
+            self.settings = settings.save({**self.settings, **changes})
         except OSError:
             return json_response({"error": "could not save the settings"}, status=500)
         self.flowlog.configure(self.settings["flowlog_days"], self.settings["flowlog_max_mb"])
@@ -2617,6 +2658,8 @@ class Dashboard:
         app.router.add_post("/api/keylog/clear", self.clear_keylog)
         app.router.add_post("/api/native/popout", self.native_popout)
         app.router.add_post("/api/native/choose-capture", self.native_choose_capture)
+        app.router.add_post("/api/native/choose-folder", self.native_choose_folder)
+        app.router.add_post("/api/ledger/anchor", self.anchor_now)
         app.router.add_get("/api/models", self.get_models)
         app.router.add_post("/api/models/active", self.set_active_model)
         app.router.add_post("/api/models/upload", self.upload_model)

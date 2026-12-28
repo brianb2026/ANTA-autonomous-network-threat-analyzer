@@ -18,10 +18,11 @@ DEFAULTS = {
     "ring_segment_mb": 256,     # a live recording rotates to a new segment at this size
     "ring_segments": 8,         # older segments kept (the rolling buffer is segment_mb x segments)
     "report_by": "",            # who made the checkup reports (an IT provider's name), shown on each
+    "anchor_dir": "",           # a folder (synced or removable) that gets the flow log's newest hash each day
 }
 LIMITS = {"flowlog_days": (1, 3650), "flowlog_max_mb": (10, 1_000_000), "ring_segment_mb": (16, 65536),
           "ring_segments": (1, 1000)}
-TEXT_LIMITS = {"report_by": 80}  # text settings: their longest length
+TEXT_LIMITS = {"report_by": 80, "anchor_dir": 1024}  # text settings: their longest length
 
 
 def path() -> str:

@@ -151,6 +151,13 @@ class Bridge:
             file_types=("Packet captures (*.pcap;*.pcapng;*.cap)", "All files (*.*)"))
         return result[0] if result else None
 
+    def choose_folder(self):
+        import webview
+
+        kind = webview.FileDialog.FOLDER if hasattr(webview, "FileDialog") else webview.FOLDER_DIALOG
+        result = self._window.create_file_dialog(kind)
+        return result[0] if result else None
+
     def reveal_captures(self):
         folder = paths.captures_dir()
         if paths.IS_WINDOWS:
