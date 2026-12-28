@@ -283,3 +283,54 @@ def test_connection_health():
     assert "Connection health" in checkup.render(r)
     one = checkup.build([], {}, {}, {}, None, [], "192.168.1.6", sessions)
     assert [h["ip"] for h in one["health"]] == ["192.168.1.6"] and not one["findings"]
+
+
+def test_automatic_checkups_during_a_live_capture(engine, tmp_path, monkeypatch):
+    """With the setting on, a live capture gets a checkup saved (owner-only) each period, named for
+    the site last typed; they stay out of the checkup history, and only the newest are kept."""
+    import time
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+    reports = tmp_path / "reports"
+    monkeypatch.setattr(checkup, "reports_dir", lambda: str(reports))
+    monkeypatch.setattr(checkup, "REPORTS_KEPT", 2)
+    path = tmp_path / "office.pcap"
+    samples.write_pcap(str(path), samples.hygiene_lab())
+
+    async def go():
+        dash, c = await make_client()
+        loop = asyncio.create_task(dash.flusher())
+        try:
+            dash.packets.reset(str(path))
+            await c.put("/api/settings", headers=AUTH, json={"settings": {"auto_checkup_hours": 24}})
+            first = await (await c.get("/api/checkup?site=Acme%20Dental", headers=AUTH)).json()
+            kept = checkup.history(dash.prefs_dir)
+            capturing = [False]
+            dash._capturing = lambda: capturing[0]
+            await asyncio.sleep(0.6)
+            idle = dash._auto_since  # (no live capture: no clock)
+            capturing[0] = True
+            await asyncio.sleep(0.6)
+            started = dash._auto_since
+            for _ in range(3):  # (three periods pass)
+                dash._auto_since = time.time() - 24 * 3600 - 1
+                await asyncio.sleep(0.6)
+                await dash._auto_task
+            return first, kept, checkup.history(dash.prefs_dir), idle, started
+        finally:
+            loop.cancel()
+            await c.close()
+    first, kept, after, idle, started = asyncio.run(go())
+    assert first["auto"] == {"hours": 24, "dir": str(reports)}
+    assert idle == 0.0 and started > 0 and after == kept
+    saved = sorted(reports.iterdir())
+    assert len(saved) <= 2 and all(p.name.endswith(" network_checkup_Acme_Dental_network.html") for p in saved)
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in saved) and "Network checkup: Acme Dental" in saved[-1].read_text()
+    # Only the newest are kept (a file someone put there stays).
+    other = tmp_path / "pruned"
+    other.mkdir()
+    (other / "notes.txt").write_text("mine")
+    for i in range(4):
+        checkup.save_report({"generated": 1_700_000_000 + i * 86400, "site": "", "device": None, "kind": "network"},
+                            f"<p>{i}</p>", str(other))
+    left = sorted(p.name for p in other.iterdir() if p.name.endswith(".html"))
+    assert [(other / n).read_text() for n in left] == ["<p>2</p>", "<p>3</p>"] and (other / "notes.txt").exists()

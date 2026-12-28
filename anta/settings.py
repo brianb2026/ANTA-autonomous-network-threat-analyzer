@@ -19,9 +19,10 @@ DEFAULTS = {
     "ring_segments": 8,         # older segments kept (the rolling buffer is segment_mb x segments)
     "report_by": "",            # who made the checkup reports (an IT provider's name), shown on each
     "anchor_dir": "",           # a folder (synced or removable) that gets the flow log's newest hash each day
+    "auto_checkup_hours": 0,    # during a live capture, save a checkup report this often (0: never)
 }
 LIMITS = {"flowlog_days": (1, 3650), "flowlog_max_mb": (10, 1_000_000), "ring_segment_mb": (16, 65536),
-          "ring_segments": (1, 1000)}
+          "ring_segments": (1, 1000), "auto_checkup_hours": (0, 720)}
 TEXT_LIMITS = {"report_by": 80, "anchor_dir": 1024}  # text settings: their longest length
 
 

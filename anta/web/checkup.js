@@ -135,6 +135,24 @@ TOOLS.checkup = (box) => {
   }
   brand.append(note);
   box.append(brand);
+  // Automatic checkups: during a live capture, a report saved every day or week.
+  const auto = el("select", { "aria-label": "Make a checkup automatically" });
+  for (const [h, label] of [[0, "Off"], [24, "Every day"], [168, "Every week"]]) auto.append(el("option", { value: String(h) }, label));
+  if (![0, 24, 168].includes(d.auto.hours)) auto.append(el("option", { value: String(d.auto.hours) }, `Every ${d.auto.hours} hours`));
+  auto.value = String(d.auto.hours);
+  const autoNote = el("span", { class: "small muted" }, d.auto.hours ? `Saved in ${d.auto.dir}` : "");
+  auto.addEventListener("change", async () => {
+    try {
+      const r = await api("/api/settings", "PUT", { settings: { auto_checkup_hours: Number(auto.value) } });
+      d.auto.hours = r.settings.auto_checkup_hours;
+      autoNote.textContent = d.auto.hours ? `Saved in ${d.auto.dir}` : "";
+    } catch (err) { autoNote.textContent = err.message; }
+  });
+  const al = el("label", { class: "small" }, "During live captures, save a checkup ");
+  al.append(auto);
+  const autoBar = el("div", { class: "ck-bar" });
+  autoBar.append(al, autoNote);
+  box.append(autoBar);
   box.append(el("p", { class: "muted small" }, `The saved report also lists ${r.kind === "device" ? "what the device sent out "
     + "and where" : "every device and what each sent out and where"}, and the recording's SHA-256: ${r.fingerprint || "none (live capture)"}.`));
 };

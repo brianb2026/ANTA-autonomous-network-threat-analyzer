@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from collections import Counter, defaultdict
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -127,6 +128,7 @@ class Dashboard:
         # The demo's own flow log: it records like a live capture, apart from the real one, fresh each run.
         self.demolog = flowlog.FlowLog(os.path.join(self.prefs_dir, "demo-flows"))
         self.anchor_error = ""  # (why the flow log's hash couldn't be written to the chosen folder)
+        self._auto_since, self._auto_task, self._site = 0.0, None, ""  # (automatic checkups; the site last named)
         self._demo_beat = 0.0
         self.analyzer.intel = self.intel
         self.analyzer.geo = self.geo
@@ -297,6 +299,14 @@ class Dashboard:
         last_summary = last_beat = last_anchor = 0.0
         while True:
             await asyncio.sleep(0.25)
+            hours = self.settings["auto_checkup_hours"]
+            if not (hours and self._capturing()):
+                self._auto_since = 0.0  # (the clock starts with each live capture)
+            elif not self._auto_since:
+                self._auto_since = time.time()
+            elif time.time() - self._auto_since >= hours * 3600 and not (self._auto_task and not self._auto_task.done()):
+                self._auto_since = time.time()
+                self._auto_task = asyncio.create_task(self._auto_checkup())
             if self.settings["anchor_dir"] and time.time() - last_anchor >= flowlog.HEARTBEAT:
                 last_anchor = time.time()
                 await self._anchor()
@@ -2046,14 +2056,29 @@ class Dashboard:
         if since and not re.fullmatch(r"[0-9a-f]{16}", since):
             return json_response({"error": "since must name an earlier checkup"}, status=400)
         site = checkup.clean_site(request.query["site"]) if "site" in request.query else None
+        if site is not None:
+            self._site = site
         try:
-            return json_response(await self._checkup(request, device, since, site))
+            r = await self._checkup(request, device, since, site)
+            r["auto"] = {"hours": self.settings["auto_checkup_hours"], "dir": checkup.reports_dir()}
+            return json_response(r)
         except PacketError as exc:
             return json_response({"error": str(exc)}, status=exc.status)
         except LookupError:
             return json_response({"error": "that earlier checkup isn't kept any more"}, status=404)
 
-    async def _checkup(self, request, device: str | None = None, since: str = "", site: str | None = None) -> dict:
+    async def _auto_checkup(self) -> str | None:
+        """Save a network checkup of the live capture so far into the reports folder. Not kept in the
+        checkup history: a growing capture is a new recording each time, and would crowd out others."""
+        try:
+            r = await self._checkup(types.SimpleNamespace(query={}), site=self._site, keep=False)
+            return await asyncio.get_running_loop().run_in_executor(None, checkup.save_report, r["report"], r["html"])
+        except (PacketError, OSError) as exc:
+            print(f"anta: automatic checkup: {exc}", file=sys.stderr)
+            return None
+
+    async def _checkup(self, request, device: str | None = None, since: str = "", site: str | None = None,
+                       keep: bool = True) -> dict:
         """A checkup report as the endpoint returns it (also made on a schedule: _auto_checkup).
         `site` None keeps the name the recording was given before."""
         sessions = await self._sessions_in(request)
@@ -2068,8 +2093,9 @@ class Dashboard:
         lg = await loop.run_in_executor(None, logins.report, sessions)
         r = await loop.run_in_executor(None, checkup.build, rows, sw, lg, q, sealed, list(self.analyzer.alerts.values()), device,
                                    sessions)
-        r["site"] = site
-        past = await loop.run_in_executor(None, checkup.remember, self.prefs_dir, r)
+        r["site"] = site if site is not None or keep else ""
+        past = await loop.run_in_executor(None, checkup.remember if keep else checkup.history, self.prefs_dir,
+                                          *((r,) if keep else ()))
         if since:
             earlier = next((h for h in past if h["id"] == since), None)
             if earlier is None:

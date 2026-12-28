@@ -22,6 +22,7 @@ import re
 import tempfile
 import time
 
+from . import paths
 from .netmap import scope_of as _scope_of
 
 PRIORITY = {1: "Fix now", 2: "Fix soon", 3: "Check"}
@@ -304,6 +305,30 @@ def history(directory: str) -> list[dict]:
         return []
     return [h for h in data if isinstance(h, dict) and isinstance(h.get("id"), str) and isinstance(h.get("findings"), list)] \
         if isinstance(data, list) else []
+
+
+REPORTS_KEPT = 200  # automatic reports kept (the oldest go)
+
+
+def reports_dir() -> str:
+    return os.path.join(paths.captures_dir(), "Checkup reports")
+
+
+def save_report(r: dict, page: str, directory: str | None = None) -> str:
+    """Save an automatic report as an owner-only HTML file named for when it was made; only the
+    newest REPORTS_KEPT stay."""
+    directory = directory or reports_dir()
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H%M", time.localtime(r["generated"]))
+    path = os.path.join(directory, f"{stamp} {file_name(r)}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(page)
+    made = sorted((n for n in os.listdir(directory) if re.match(r"\d{4}-\d{2}-\d{2} \d{4} .*\.html$", n)), reverse=True)
+    for old in made[REPORTS_KEPT:]:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(directory, old))
+    return path
 
 
 def clean_site(name: str) -> str:
