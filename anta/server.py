@@ -1987,25 +1987,51 @@ class Dashboard:
         """The recorded history (ledger.py): what left the network between ?from= and ?to= (epoch
         seconds; the last 24 hours by default), whether the flow log is intact, and whether the
         recorder was running throughout."""
-        now = time.time()
-        demo = bool(self.sessions and self.sessions.state.get("demo"))
-        log = self.demolog if demo else self.flowlog  # (while the demo is open: its own recording)
-        log.flush()
-        loop = asyncio.get_running_loop()
-        first, last = await loop.run_in_executor(None, ledger.span, log.dir) if demo else (None, None)
         try:
-            last = float(request.query.get("to") or last or now)
-            first = float(request.query.get("from") or first or last - 86400)
-        except ValueError:
-            return json_response({"error": "from and to must be times in seconds"}, status=400)
-        if not (0 <= first < last <= now + 86400 and last - first <= 366 * 86400):
-            return json_response({"error": "choose a stretch of up to a year that ends before tomorrow"}, status=400)
-        result = await loop.run_in_executor(None, ledger.answer, log.dir, first, last)
+            log, demo, first, last = await self._ledger_window(request.query)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        result = await asyncio.get_running_loop().run_in_executor(None, ledger.answer, log.dir, first, last)
         result["recording"] = self._capturing() and bool(self.settings["flowlog_live"])
         result["demo"] = demo
         result["dir"] = log.dir
         result["anchor"] = {"dir": self.settings["anchor_dir"], "error": self.anchor_error, "file": ledger.ANCHOR}
         return json_response(result)
+
+    async def _ledger_window(self, given) -> tuple:
+        """(the log, whether it is the demo's, first, last) for a stretch given as from/to."""
+        now = time.time()
+        demo = bool(self.sessions and self.sessions.state.get("demo"))
+        log = self.demolog if demo else self.flowlog  # (while the demo is open: its own recording)
+        log.flush()
+        first, last = await asyncio.get_running_loop().run_in_executor(None, ledger.span, log.dir) if demo else (None, None)
+        try:
+            last = float(given.get("to") or last or now)
+            first = float(given.get("from") or first or last - 86400)
+        except (TypeError, ValueError):
+            raise ValueError("from and to must be times in seconds") from None
+        if not (0 <= first < last <= now + 86400 and last - first <= 366 * 86400):
+            raise ValueError("choose a stretch of up to a year that ends before tomorrow")
+        return log, demo, first, last
+
+    async def ledger_package(self, request: web.Request) -> web.Response:
+        """The stretch What left shows, as an evidence package (zip) to hand over."""
+        try:
+            log, demo, first, last = await self._ledger_window(await self._body(request))
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, ledger.answer, log.dir, first, last)
+        fd, path = tempfile.mkstemp(prefix="anta_evidence_", suffix=".zip", dir=runtime_dir())
+        os.close(fd)
+        try:
+            done = await loop.run_in_executor(None, ledger.package, log.dir, first, last, path, result)
+        except OSError as exc:
+            self._remove(path)
+            return json_response({"error": f"couldn't make the package: {exc.strerror or exc}"}, status=500)
+        stamp = time.strftime("%Y-%m-%d", time.gmtime(first))
+        return json_response({**self._offer(path, f"ANTA {'demo ' if demo else ''}evidence {stamp}.zip", "application/zip"),
+                              **done})
 
     async def checkup_get(self, request: web.Request) -> web.Response:
         """The checkup report (checkup.py): the whole network for an IT client, or ?device= one
@@ -2660,6 +2686,7 @@ class Dashboard:
         app.router.add_post("/api/native/choose-capture", self.native_choose_capture)
         app.router.add_post("/api/native/choose-folder", self.native_choose_folder)
         app.router.add_post("/api/ledger/anchor", self.anchor_now)
+        app.router.add_post("/api/ledger/package", self.ledger_package)
         app.router.add_get("/api/models", self.get_models)
         app.router.add_post("/api/models/active", self.set_active_model)
         app.router.add_post("/api/models/upload", self.upload_model)

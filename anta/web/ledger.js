@@ -122,6 +122,23 @@ TOOLS.ledger = (box) => {
     keep.append(fl, choose, now, msg);
     proof.append(keep);
   }
+  if (c.head) {  // (the stretch, its lines and a checker to hand to an insurer, a lawyer or IT)
+    const pack = el("button", { type: "button", class: "tb small" }, "Save an evidence package…");
+    const note = el("span", { class: "small muted" }, "The log's lines for this stretch, the answer, and a checker anyone can run.");
+    pack.addEventListener("click", async () => {
+      pack.disabled = true;
+      try {
+        const r = await api("/api/ledger/package", "POST", { from: d.from, to: d.to });
+        saveDownload(r);
+        note.textContent = `Saved ${r.name}: ${fmtNum(r.files)} day${r.files === 1 ? "" : "s"} of the log, `
+          + (r.intact ? "intact." : "not intact (verify.py inside shows where).");
+      } catch (err) { note.textContent = err.message; }
+      pack.disabled = false;
+    });
+    const bar = el("div", { class: "ck-bar" });
+    bar.append(pack, note);
+    proof.append(bar);
+  }
   box.append(proof);
 
   const pct = Math.round(d.coverage * 1000) / 10;

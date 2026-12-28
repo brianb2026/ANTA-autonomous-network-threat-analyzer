@@ -289,3 +289,65 @@ def test_the_daily_fingerprint_in_a_folder(tmp_path, monkeypatch):
     missing, saved, written, fresh, due = asyncio.run(go())
     assert missing == 400 and saved == str(keep) and written["written"]["n"] == 1 and written["error"] == ""
     assert fresh is None and due["n"] == 2
+
+
+def test_an_evidence_package_anyone_can_check(tmp_path, monkeypatch):
+    """The package holds the stretch's days of the log, the answer and a checker that runs on
+    plain Python: it passes an intact log, matches a hash kept elsewhere, and catches an edit or
+    a whole rewritten log. Days before the stretch stay out."""
+    import subprocess
+    import sys
+    import zipfile
+    monkeypatch.setattr(flowlog, "_now", lambda: T - 86400)
+    log, _ = log_of(tmp_path, n=1, beats=False)  # (the day before: not in the package)
+    monkeypatch.setattr(flowlog, "_now", lambda: T)
+    log, path = log_of(tmp_path, n=3)
+    kept = ledger.verify(log.dir)["head"]["h"]
+    out = tmp_path / "evidence.zip"
+    done = ledger.package(log.dir, T - 1, T + 3600, str(out), ledger.answer(log.dir, T - 1, T + 3600))
+    assert done["files"] == 1 and done["intact"]
+
+    def check(*args, edit=None):
+        where = tmp_path / f"open{len(list(tmp_path.glob('open*')))}"
+        zipfile.ZipFile(out).extractall(where)
+        if edit:
+            f = where / "flows" / path.name
+            f.write_text(edit(f.read_text()))
+        r = subprocess.run([sys.executable, "-I", str(where / "verify.py"), *args], capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout, where
+    code, text, where = check(kept)
+    assert code == 0 and "all intact" in text and f"matches line {done['head']['n']}" in text
+    assert sorted(p.name for p in where.iterdir()) == ["README.txt", "answer.json", "flows", "verify.py"]
+    assert [p.name for p in (where / "flows").iterdir()] == [path.name]
+    readme = (where / "README.txt").read_text()
+    for name in ("answer.json", "verify.py", f"flows/{path.name}"):
+        data = (where / name).read_bytes()
+        assert f"{hashlib.sha256(data).hexdigest()}  {name}" in readme
+    assert json.loads((where / "answer.json").read_text())["devices"][0]["ip"] == "10.0.0.5"
+    code, text, _ = check(edit=lambda t: t.replace('"orig_bytes":1500', '"orig_bytes":15', 1))
+    assert code == 1 and "changed after it was written" in text
+    code, text, _ = check(edit=lambda t: "".join(t.splitlines(True)[:1] + t.splitlines(True)[2:]))  # (a line removed)
+    assert code == 1 and "doesn't follow the line before it" in text
+    # A rewritten log (every hash redone) is intact on its own, but doesn't have the kept hash.
+    other = flowlog.FlowLog(str(tmp_path / "forged"))
+    for i in range(4):
+        other.write(session(src="10.0.0.5", dst="198.51.100.66", start=T + i * 60, end=T + i * 60 + 5, flow_id=i))
+    other.close()
+    forged = (tmp_path / "forged" / path.name).read_text()
+    code, text, _ = check(kept, edit=lambda t: forged)
+    assert code == 1 and "all intact" in text and "no line here has it" in text
+
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+
+    async def go():
+        dash, c = await make_client()
+        try:
+            dash.flowlog.write(session(start=T, end=T + 5))
+            bad = (await c.post("/api/ledger/package", headers=AUTH, json={"from": "x"})).status
+            r = await (await c.post("/api/ledger/package", headers=AUTH, json={"from": T - 60, "to": T + 60})).json()
+            body = await (await c.get(r["download"], headers=AUTH)).read()
+            return bad, r, body
+        finally:
+            await c.close()
+    bad, r, body = asyncio.run(go())
+    assert bad == 400 and r["name"] == "ANTA evidence 2026-09-21.zip" and r["files"] == 1 and body[:4] == b"PK\x03\x04"

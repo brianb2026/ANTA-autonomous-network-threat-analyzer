@@ -22,6 +22,7 @@ import json
 import os
 import re
 import threading
+import zipfile
 
 from .flowlog import FILE_RE, HEARTBEAT
 from .netmap import scope_of as _scope_of
@@ -141,6 +142,47 @@ def anchor(directory: str, folder: str) -> dict | None:
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(line)
     return {"n": head["n"], "h": head["h"], "file": path, "line": line.strip()}
+
+
+CHECKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "evidence", "verify.py")
+
+
+def package(directory: str, first: float, last: float, out_path: str, result: dict) -> dict:
+    """An evidence package (zip): the log's files from the stretch's first day to its newest line,
+    the answer for that stretch, a checker anyone can run with plain Python, and a README with
+    each file's SHA-256."""
+    day = _day(first).isoformat()
+    names = [n for n in _files(directory) if FILE_RE.fullmatch(n).group(1) >= day]
+    v = verify(directory)
+    sums, utc = [], lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
+        def put(arc: str, data: bytes) -> None:
+            z.writestr(arc, data)
+            sums.append(f"{hashlib.sha256(data).hexdigest()}  {arc}")
+        for n in names:
+            with open(os.path.join(directory, n), "rb") as fh:
+                put(f"flows/{n}", fh.read())
+        with open(CHECKER, "rb") as fh:
+            put("verify.py", fh.read())
+        put("answer.json", json.dumps(result, indent=1, default=str).encode())
+        head = v["head"]
+        z.writestr("README.txt", "\n".join([
+            "ANTA flow log: evidence package",
+            "",
+            f"The question: what left the network between {utc(first)} and {utc(last)}.",
+            "answer.json is ANTA's answer; flows/ holds the recorded lines it was read from, one per connection,",
+            "with heartbeats showing the recorder was running.",
+            "",
+            "To check the lines weren't changed: python3 verify.py",
+            "If a hash of the log was kept elsewhere (for example 'ANTA flow log fingerprints.txt' in a synced",
+            "folder), give it too: python3 verify.py HASH, or python3 verify.py \"ANTA flow log fingerprints.txt\"",
+            "",
+            f"When packaged the log was {'intact' if v['intact'] else 'NOT intact: see verify.py'}; "
+            + (f"newest line {head['n']}, SHA-256 {head['h']}." if head else "it had no lines."),
+            "",
+            "SHA-256 of each file:",
+            *sums, ""]))
+    return {"files": len(names), "head": head, "intact": v["intact"]}
 
 
 def span(directory: str) -> tuple[float | None, float | None]:
