@@ -29,6 +29,11 @@ RISKY_SERVICES = {("tcp", 23): ("Telnet", "SSH"), ("tcp", 21): ("FTP", "SFTP or 
                   ("tcp", 5900): ("VNC", "VNC through SSH or a VPN"), ("udp", 161): ("SNMP", "SNMPv3")}
 LOCAL = ("private", "link-local", "cgnat")
 OLD_TLS = {0x0300: "SSL 3.0", 0x0301: "TLS 1.0", 0x0302: "TLS 1.1"}
+# Services that must not answer the internet (fix now); web servers often should (check); anything else: fix soon.
+EXPOSED = {3389: "Remote Desktop", 445: "Windows file sharing (SMB)", 139: "Windows file sharing (SMB)", 5900: "VNC",
+           23: "Telnet", 21: "FTP", 5985: "Windows remote management", 5986: "Windows remote management",
+           3306: "MySQL", 5432: "PostgreSQL", 1433: "SQL Server", 27017: "MongoDB", 6379: "Redis", 9200: "Elasticsearch"}
+WEB_PORTS = {80: "A web server", 443: "A web server", 8080: "A web server", 8443: "A web server"}
 HISTORY = "checkups.json"  # earlier network checkups' findings (nothing else), to compare later ones with
 KEEP = 100
 # ETSI EN 303 645 provisions a capture can say something about; the rest need the device itself.
@@ -116,13 +121,15 @@ def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: d
 
 
 def _hygiene(sessions, add, scope_of=_scope_of) -> None:
-    """Weaknesses the network's own traffic shows that a setting fixes: SMB1 and old TLS on local
-    servers, name broadcasts any device can answer, WPAD lookups, and lookups that skip the
-    office's resolver."""
-    smb1, old_tls, names, wpad, out_dns, resolvers = {}, {}, {}, set(), {}, set()
+    """Weaknesses the network's own traffic shows that a setting fixes: local devices the internet
+    can reach, SMB1 and old TLS on local servers, name broadcasts any device can answer, WPAD
+    lookups, and lookups that skip the office's resolver."""
+    smb1, old_tls, names, wpad, out_dns, resolvers, exposed = {}, {}, {}, set(), {}, set(), {}
     for s in sessions:
         src, dst, port = s.get("src_ip") or "", s.get("dst_ip") or "", s.get("dst_port")
         mine, theirs = scope_of(src) in LOCAL, scope_of(dst)
+        if s.get("proto") == "tcp" and theirs in LOCAL and scope_of(src) == "public" and (s.get("tcp") or {}).get("handshake"):
+            exposed.setdefault((dst, port), set()).add(src)  # (it accepted a connection from the internet)
         head = s.get("stream_head") or {}
         if s.get("app") == "smb" and theirs in LOCAL and head.get("s2c_from_start") and head.get("s2c", "")[8:16] == "ff534d42":
             smb1.setdefault(dst, set()).add(src)  # (the server answered in SMB1: a client merely offering it is normal)
@@ -138,6 +145,15 @@ def _hygiene(sessions, add, scope_of=_scope_of) -> None:
                 resolvers.add(dst)
             elif theirs == "public":
                 out_dns.setdefault(src, set()).add(f"{dst}{' (DNS over TLS)' if port == 853 else ''}")
+    for (server, port), outside in sorted(exposed.items()):
+        what = EXPOSED.get(port) or WEB_PORTS.get(port) or f"TCP port {port}"
+        priority = 1 if port in EXPOSED else 3 if port in WEB_PORTS else 2
+        add("exposed", priority, [server], f"{what} reachable from the internet",
+            f"{len(outside)} address{'es' if len(outside) != 1 else ''} on the internet connected to {server} on port {port} "
+            "and it answered" + (": anyone can try passwords and known attacks on it" if priority == 1 else ""),
+            "If it isn't meant to be public, close the port forward on the router; if it is, keep it updated." if priority == 3
+            else "Close the port forward on the router (and turn off UPnP if a device opened it itself); reach it through "
+            "a VPN instead.", f"ip.dst == {server} && tcp.dstport == {port} && tcp.flags.syn == 1 && tcp.flags.ack == 0")
     for server, clients in smb1.items():
         add("service", 1, [server], "SMB version 1 offered",
             f"{server} answered {len(clients)} device{'s' if len(clients) != 1 else ''} in SMB version 1, the version "
@@ -180,7 +196,7 @@ def _etsi(ip: str, findings: list[dict], asset: dict, q: dict, software: dict) -
     old = [f for f in findings if f["kind"] == "software"]
     sent = int(q.get("open") or 0) - int(q.get("icmp") or 0)
     clear = max(0, sent - int(q.get("encrypted") or 0))
-    risky = [f for f in findings if f["kind"] == "service"]
+    risky = [f for f in findings if f["kind"] in ("service", "exposed")]
     services = asset.get("services") or []
     rows = {}
 

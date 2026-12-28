@@ -125,6 +125,8 @@ def test_weaknesses_a_setting_fixes(engine, tmp_path):
         "LLMNR and NetBIOS name broadcasts": (2, ["192.168.80.21", "192.168.80.22"]),
         "Looks for a web proxy by name (WPAD)": (3, ["192.168.80.23"]),
         "Lookups that skip the office's resolver": (3, ["192.168.80.24", "192.168.80.25"]),
+        "Remote Desktop reachable from the internet": (1, ["192.168.80.40"]),
+        "A web server reachable from the internet": (3, ["192.168.80.41"]),
     }
     # With no office resolver in sight, asking an outside one is simply how the network works.
     alone = [s for s in sessions if s["dst_ip"] != "192.168.80.1"]
@@ -133,6 +135,9 @@ def test_weaknesses_a_setting_fixes(engine, tmp_path):
     # The printer's own report counts TLS 1.0 against communicating securely (ETSI 5.5).
     etsi = {x["id"]: x for x in checkup.build([], {}, {}, {}, None, [], "192.168.80.32", sessions)["etsi"]}
     assert etsi["5.5"]["status"] == "Concern" and "TLS 1.0" in etsi["5.5"]["evidence"]
+    # Remote Desktop open to the internet is attack surface (ETSI 5.6).
+    etsi = {x["id"]: x for x in checkup.build([], {}, {}, {}, None, [], "192.168.80.40", sessions)["etsi"]}
+    assert etsi["5.6"]["status"] == "Concern" and "203.0.113" not in etsi["5.6"]["evidence"]
 
 
 def test_compared_with_an_earlier_checkup(engine, tmp_path, monkeypatch):
@@ -161,11 +166,11 @@ def test_compared_with_an_earlier_checkup(engine, tmp_path, monkeypatch):
         finally:
             await c.close()
     first, then, bad, gone, prefs = asyncio.run(go())
-    assert [h["findings"] for h in first["history"]] == [4] and (bad, gone) == (400, 404)
+    assert [h["findings"] for h in first["history"]] == [6] and (bad, gone) == (400, 404)
     since = then["report"]["since"]
     assert [(g["what"], g["devices"]) for g in since["gone"]] == [("SMB version 1 offered", ["192.168.80.30"])]
     assert [(g["what"], g["devices"]) for g in since["new"]] == [("Looks for a web proxy by name (WPAD)", ["192.168.80.23"])]
-    assert len(since["still"]) == 3 and "Since the checkup of" in then["html"]
+    assert len(since["still"]) == 5 and "Since the checkup of" in then["html"]
     path = os.path.join(prefs, checkup.HISTORY)
     kept = json.load(open(path))
     assert len(kept) == 2 and set(kept[0]["findings"][0]) == {"kind", "priority", "label", "what", "devices"}

@@ -1922,11 +1922,13 @@ if __name__ == "__main__":
 def hygiene_lab(t0=0.0):
     """An office on 192.168.80.0/24 with weaknesses IT fixes with a setting (checkup.py): name
     broadcasts (LLMNR, NBT-NS), a WPAD lookup, a laptop and a phone skipping the office resolver
-    (plain DNS, DNS over TLS), a NAS answering in SMB1, and a printer offering TLS 1.0. Beside them
-    a server answering in SMB2, and the office resolver forwarding to an outside one: not findings."""
+    (plain DNS, DNS over TLS), a NAS answering in SMB1, a printer offering TLS 1.0, and a PC whose
+    Remote Desktop and a web server the internet reaches. Beside them a server answering in SMB2,
+    the office resolver forwarding to an outside one, and an SSH probe from outside nobody
+    answered: not findings."""
     import random
 
-    from anta.tools.pcapgen import tls_client_hello, tls_server_hello, BROWSER_CIPHERS, BROWSER_EXTS
+    from anta.tools.pcapgen import BROWSER_CIPHERS, BROWSER_EXTS, tcp_frame, tls_client_hello, tls_server_hello
 
     rng = random.Random(80)
     resolver = "192.168.80.1"
@@ -1958,4 +1960,9 @@ def hygiene_lab(t0=0.0):
     tcp("192.168.80.27", 51002, "192.168.80.31", 445, smb_negotiate, b"\x00\x00\x00\x45\xfeSMB" + bytes(64), 9)   # SMB2
     tcp("192.168.80.28", 51003, "192.168.80.32", 443, tls_client_hello("printer.local", BROWSER_CIPHERS, BROWSER_EXTS,
                                                                          rng=rng), old_hello(0x0301), 10)  # TLS 1.0
+    tcp("203.0.113.50", 40001, "192.168.80.40", 3389, b"\x03\x00\x00\x13\x0e\xe0" + bytes(13), b"\x03\x00\x00\x0b" + bytes(7), 11)
+    tcp("198.51.100.9", 40002, "192.168.80.40", 3389, b"\x03\x00\x00\x13\x0e\xe0" + bytes(13), b"\x03\x00\x00\x0b" + bytes(7), 12)
+    tcp("203.0.113.51", 40003, "192.168.80.41", 443, tls_client_hello("shop.example", BROWSER_CIPHERS, BROWSER_EXTS, rng=rng),
+        tls_server_hello(rng), 13)
+    frames.append((t0 + 14, tcp_frame("203.0.113.52", 40004, "192.168.80.42", 22, 1, 0, 0x02)))  # (a probe, unanswered)
     return sorted(frames, key=lambda f: f[0])
