@@ -223,3 +223,24 @@ def test_the_server_marks_lines_from_opened_files(tmp_path, monkeypatch):
     lines = [json.loads(x) for x in (tmp_path / "data" / "flows" / "flows-2026-09-21.jsonl").read_text().splitlines()]
     assert [x.get("replayed") for x in lines] == [True, None]
     assert ledger.answer(directory, T - 1, T + 60)["devices"][0]["connections"] == 1  # (only the live one counts)
+
+
+def test_first_time_destinations(tmp_path):
+    """A place a device never sent to before the stretch is marked first time; a place it used the
+    day before is not, even if another device uses it for the first time."""
+    log = flowlog.FlowLog(str(tmp_path / "flows"))
+    day = 86400
+    for k, (src, sni, start) in enumerate([("10.0.0.5", "files.example", T - day),          # (yesterday)
+                                           ("10.0.0.5", "files.example", T + 60),
+                                           ("10.0.0.5", "drop.example", T + 120),
+                                           ("10.0.0.6", "files.example", T + 180)]):
+        log.write(session(src=src, dst="198.51.100.66", start=start, end=start + 5, flow_id=k, app="tls", tls={"sni": sni}))
+    log.close()
+    r = ledger.answer(log.dir, T, T + 3600)
+    assert r["since"] == T - day
+    assert [(t["device"], t["to"]) for t in r["first_time"]] == [("10.0.0.5", "drop.example"), ("10.0.0.6", "files.example")]
+    five = next(d for d in r["devices"] if d["ip"] == "10.0.0.5")
+    assert {t["to"]: t["new"] for t in five["to"]} == {"drop.example": True, "files.example": False}
+    # With nothing recorded before the stretch, nothing can be called new.
+    r = ledger.answer(log.dir, T - day - 1, T + 3600)
+    assert r["since"] is None and r["first_time"] == [] and not any(t["new"] for d in r["devices"] for t in d["to"])

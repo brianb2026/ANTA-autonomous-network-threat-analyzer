@@ -4,11 +4,14 @@
 // value escaped), saved as a self-contained file that prints to PDF from any browser.
 "use strict";
 
-const ckView = { device: "" };
+const ckView = { device: "", since: "" };
 
 TOOLS.checkup = (box) => {
   const all = invGet("checkup", "/api/checkup");
-  const slot = ckView.device ? invGet(`checkup:${ckView.device}`, `/api/checkup?device=${encodeURIComponent(ckView.device)}`) : all;
+  const q = new URLSearchParams();
+  if (ckView.device) q.set("device", ckView.device);
+  if (ckView.since) q.set("since", ckView.since);
+  const slot = q.toString() ? invGet(`checkup:${q}`, `/api/checkup?${q}`) : all;
   box.append(el("p", { class: "tool-note" }, "One report to hand over: for an IT client, the whole network's fix list, devices "
     + "and what left the network; for a device's maker, one device's findings with evidence toward ETSI EN 303 645. Every "
     + "finding names the filter that shows its packets, and the report carries the recording's SHA-256. Passwords are never "
@@ -24,6 +27,20 @@ TOOLS.checkup = (box) => {
   const lab = el("label", { class: "small" }, "Report on ");
   lab.append(pick);
   bar.append(lab);
+  const earlier = (all.data && all.data.history) || [];
+  if (earlier.length) {  // (earlier checkups ANTA kept: their findings only)
+    const cmp = el("select");
+    cmp.append(el("option", { value: "" }, "Don't compare"));
+    for (const h of earlier) {
+      cmp.append(el("option", { value: h.id }, `The checkup of ${h.first ? quietWhen(h.first) : "an earlier recording"} `
+        + `(${h.names.join(", ")}, ${h.findings} finding${h.findings === 1 ? "" : "s"})`));
+    }
+    cmp.value = ckView.since;
+    cmp.addEventListener("change", () => { ckView.since = cmp.value; RX.rerender(); });
+    const cl = el("label", { class: "small" }, "Compare with ");
+    cl.append(cmp);
+    bar.append(cl);
+  }
   box.append(bar);
   if (invPending(box, slot, "everything for the report")) return;
   const d = slot.data;
@@ -47,10 +64,22 @@ TOOLS.checkup = (box) => {
       { label: "What the traffic shows", type: "text", get: (x) => x.evidence },
     ], r.etsi, {});
   }
+  if (r.since) {
+    section(box, `Since the checkup of ${r.since.first ? quietWhen(r.since.first) : "an earlier recording"}`,
+      "a finding no longer seen is fixed, or its device was off or quiet this time");
+    const rows = [["No longer seen", "gone"], ["New", "new"], ["Still open", "still"]]
+      .flatMap(([change, key]) => r.since[key].map((g) => ({ change, ...g })));
+    dataTable(box, "checkup-since", [
+      { label: "Change", type: "text", get: (x) => x.change },
+      { label: "Priority", type: "text", get: (x) => x.label },
+      { label: "What", type: "text", get: (x) => x.what },
+      { label: "Device", type: "text", get: (x) => x.devices.slice(0, 10).join(", ") + (x.devices.length > 10 ? ` and ${x.devices.length - 10} more` : "") },
+    ], rows, {});
+  }
   section(box, "What to fix", "worst first; click a row for its packets");
   dataTable(box, "checkup", [
     { label: "Priority", type: "text", get: (x) => x.label },
-    { label: "Device", type: "text", get: (x) => x.devices.join(", ") },
+    { label: "Device", type: "text", get: (x) => x.devices.slice(0, 10).join(", ") + (x.devices.length > 10 ? ` and ${x.devices.length - 10} more` : "") },
     { label: "What", type: "text", get: (x) => x.what },
     { label: "Why", type: "text", get: (x) => x.why },
     { label: "What to do", type: "text", get: (x) => x.fix },

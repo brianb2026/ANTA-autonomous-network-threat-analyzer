@@ -10,6 +10,7 @@ import pytest
 
 from anta import checkup
 from anta.tools import samples
+from conftest import run_engine
 from test_server import AUTH, make_client
 
 WEB = os.path.join(os.path.dirname(checkup.__file__), "web")
@@ -108,3 +109,64 @@ console.log(JSON.stringify(asked.map((t) => { const r = cmdRead(t); return r.kin
     r = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=20)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout) == ["moves"] * 3 + ["checkup"] * 3 + ["ledger"] * 3 + ["ask"]
+
+
+def test_weaknesses_a_setting_fixes(engine, tmp_path):
+    """samples.hygiene_lab: SMB1 and TLS 1.0 on local servers, name broadcasts, a WPAD lookup and
+    lookups skipping the office resolver are on the fix list; SMB2 and the resolver's own
+    forwarding are not."""
+    path = tmp_path / "hygiene.pcap"
+    samples.write_pcap(str(path), samples.hygiene_lab())
+    sessions = [r for r in run_engine(engine, "-r", str(path)) if r.get("type") == "session"]
+    found = {f["what"]: (f["priority"], f["devices"]) for f in checkup.build([], {}, {}, {}, None, [], None, sessions)["findings"]}
+    assert found == {
+        "SMB version 1 offered": (1, ["192.168.80.30"]),
+        "TLS 1.0 offered": (2, ["192.168.80.32"]),
+        "LLMNR and NetBIOS name broadcasts": (2, ["192.168.80.21", "192.168.80.22"]),
+        "Looks for a web proxy by name (WPAD)": (3, ["192.168.80.23"]),
+        "Lookups that skip the office's resolver": (3, ["192.168.80.24", "192.168.80.25"]),
+    }
+    # With no office resolver in sight, asking an outside one is simply how the network works.
+    alone = [s for s in sessions if s["dst_ip"] != "192.168.80.1"]
+    assert "Lookups that skip the office's resolver" not in {f["what"] for f in checkup.build(
+        [], {}, {}, {}, None, [], None, alone)["findings"]}
+    # The printer's own report counts TLS 1.0 against communicating securely (ETSI 5.5).
+    etsi = {x["id"]: x for x in checkup.build([], {}, {}, {}, None, [], "192.168.80.32", sessions)["etsi"]}
+    assert etsi["5.5"]["status"] == "Concern" and "TLS 1.0" in etsi["5.5"]["evidence"]
+
+
+def test_compared_with_an_earlier_checkup(engine, tmp_path, monkeypatch):
+    """Each network checkup's findings are kept (only them, owner-only); a later checkup compared with
+    it lists what is no longer seen, what is new and what is still open."""
+    import socket
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+    lab = samples.hygiene_lab()
+    without = lambda ip, t=0.0: [(ts + t, f) for ts, f in lab if socket.inet_aton(ip) not in f]  # noqa: E731
+    march, april = tmp_path / "march.pcap", tmp_path / "april.pcap"
+    samples.write_pcap(str(march), without("192.168.80.23"))         # (no WPAD lookup yet)
+    samples.write_pcap(str(april), without("192.168.80.30", 86400))  # (the SMB1 NAS gone, a day later)
+
+    async def go():
+        dash, c = await make_client()
+        try:
+            dash.packets.reset(str(march))
+            assert (await c.get("/api/checkup", headers=AUTH)).status == 200
+            dash.packets.reset(str(april))
+            first = await (await c.get("/api/checkup", headers=AUTH)).json()
+            earlier = first["history"][0]["id"]
+            then = await (await c.get(f"/api/checkup?since={earlier}", headers=AUTH)).json()
+            bad = (await c.get("/api/checkup?since=nope", headers=AUTH)).status
+            gone = (await c.get("/api/checkup?since=0123456789abcdef", headers=AUTH)).status
+            return first, then, bad, gone, dash.prefs_dir
+        finally:
+            await c.close()
+    first, then, bad, gone, prefs = asyncio.run(go())
+    assert [h["findings"] for h in first["history"]] == [4] and (bad, gone) == (400, 404)
+    since = then["report"]["since"]
+    assert [(g["what"], g["devices"]) for g in since["gone"]] == [("SMB version 1 offered", ["192.168.80.30"])]
+    assert [(g["what"], g["devices"]) for g in since["new"]] == [("Looks for a web proxy by name (WPAD)", ["192.168.80.23"])]
+    assert len(since["still"]) == 3 and "Since the checkup of" in then["html"]
+    path = os.path.join(prefs, checkup.HISTORY)
+    kept = json.load(open(path))
+    assert len(kept) == 2 and set(kept[0]["findings"][0]) == {"kind", "priority", "label", "what", "devices"}
+    assert os.stat(path).st_mode & 0o777 == 0o600

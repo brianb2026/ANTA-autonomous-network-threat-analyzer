@@ -6,7 +6,7 @@
 
 // A destination as the "Where it went" columns show it: how it was reached, and whether only this device went there.
 function whereWent(t) {
-  const notes = [t.via, t.devices === 1 ? "only this device" : ""].filter(Boolean);
+  const notes = [t.via, t.devices === 1 ? "only this device" : "", t.new ? "first time" : ""].filter(Boolean);
   return notes.length ? `${t.to} (${notes.join(", ")})` : t.to;
 }
 

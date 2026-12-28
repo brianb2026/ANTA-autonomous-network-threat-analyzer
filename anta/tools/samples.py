@@ -1917,3 +1917,45 @@ if __name__ == "__main__":
             fh.write(keylog)
     else:
         write_pcap(sys.argv[1], all_samples())
+
+
+def hygiene_lab(t0=0.0):
+    """An office on 192.168.80.0/24 with weaknesses IT fixes with a setting (checkup.py): name
+    broadcasts (LLMNR, NBT-NS), a WPAD lookup, a laptop and a phone skipping the office resolver
+    (plain DNS, DNS over TLS), a NAS answering in SMB1, and a printer offering TLS 1.0. Beside them
+    a server answering in SMB2, and the office resolver forwarding to an outside one: not findings."""
+    import random
+
+    from anta.tools.pcapgen import tls_client_hello, tls_server_hello, BROWSER_CIPHERS, BROWSER_EXTS
+
+    rng = random.Random(80)
+    resolver = "192.168.80.1"
+    frames = []
+
+    def ask(client, server, name, t, txid, sport=53000):
+        dport = 5355 if server == "224.0.0.252" else 137 if server.endswith(".255") else 53
+        frames.append((t0 + t, udp(client, server, sport + txid % 1000, dport, dns_query_msg(txid, name))))
+
+    def tcp(client, cport, server, sport, up, down, t):
+        frames.extend(tcp_session(client, cport, server, sport, [(True, up), (False, down)], t0=t0 + t))
+
+    def old_hello(version):
+        body = struct.pack("!H", version) + rng.randbytes(32) + b"\x00" + struct.pack("!HB", 0x002F, 0)
+        hs = b"\x02" + struct.pack("!I", len(body))[1:] + body
+        return struct.pack("!BHH", 0x16, version, len(hs)) + hs
+
+    ask("192.168.80.21", "224.0.0.252", "fileserver", 1, 1)                 # LLMNR
+    nb = "".join(chr(0x41 + (b >> 4)) + chr(0x41 + (b & 15)) for b in b"PRINTSRV".ljust(15) + b"\0")  # (RFC 1001 §14.1)
+    ask("192.168.80.22", "192.168.80.255", nb, 2, 2)                        # NBT-NS
+    ask("192.168.80.23", resolver, "wpad.corp.example", 3, 3)               # WPAD, through the office resolver
+    ask("192.168.80.10", resolver, "www.example.com", 4, 4)                 # ordinary lookups
+    ask("192.168.80.24", "8.8.8.8", "www.example.com", 5, 5)                # plain DNS straight out
+    ask(resolver, "9.9.9.9", "www.example.com", 6, 6)                       # (the resolver forwarding: fine)
+    tcp("192.168.80.25", 51000, "1.1.1.1", 853, tls_client_hello("one.one.one.one", BROWSER_CIPHERS, BROWSER_EXTS, rng=rng),
+        tls_server_hello(rng), 7)                                           # DNS over TLS
+    smb_negotiate = b"\x00\x00\x00\x2c\xffSMBr" + bytes(39)
+    tcp("192.168.80.26", 51001, "192.168.80.30", 445, smb_negotiate, b"\x00\x00\x00\x25\xffSMBr" + bytes(32), 8)  # SMB1
+    tcp("192.168.80.27", 51002, "192.168.80.31", 445, smb_negotiate, b"\x00\x00\x00\x45\xfeSMB" + bytes(64), 9)   # SMB2
+    tcp("192.168.80.28", 51003, "192.168.80.32", 443, tls_client_hello("printer.local", BROWSER_CIPHERS, BROWSER_EXTS,
+                                                                         rng=rng), old_hello(0x0301), 10)  # TLS 1.0
+    return sorted(frames, key=lambda f: f[0])

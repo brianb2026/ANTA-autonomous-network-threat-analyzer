@@ -1980,6 +1980,9 @@ class Dashboard:
                 device = str(ipaddress.ip_address(device))
             except ValueError:
                 return json_response({"error": "device must be an IP address"}, status=400)
+        since = request.query.get("since") or ""
+        if since and not re.fullmatch(r"[0-9a-f]{16}", since):
+            return json_response({"error": "since must name an earlier checkup"}, status=400)
         try:
             sessions = await self._sessions_in(request)
             rows = await self._asset_rows(self._scope(request.query.get("scope")))
@@ -1993,8 +1996,18 @@ class Dashboard:
             return json_response({"error": str(exc)}, status=exc.status)
         loop = asyncio.get_running_loop()
         lg = await loop.run_in_executor(None, logins.report, sessions)
-        r = await loop.run_in_executor(None, checkup.build, rows, sw, lg, q, sealed, list(self.analyzer.alerts.values()), device)
-        return json_response({"report": r, "html": checkup.render(r), "file_name": checkup.file_name(r)})
+        r = await loop.run_in_executor(None, checkup.build, rows, sw, lg, q, sealed, list(self.analyzer.alerts.values()), device,
+                                   sessions)
+        past = await loop.run_in_executor(None, checkup.remember, self.prefs_dir, r)
+        if since:
+            earlier = next((h for h in past if h["id"] == since), None)
+            if earlier is None:
+                return json_response({"error": "that earlier checkup isn't kept any more"}, status=404)
+            r["since"] = checkup.compare(r, earlier)
+        mine = (r.get("fingerprint") or "")[:16]
+        return json_response({"report": r, "html": checkup.render(r), "file_name": checkup.file_name(r),
+                              "history": [{"id": h["id"], "first": h.get("first"), "names": h.get("names") or [],
+                                           "findings": len(h["findings"])} for h in past if h["id"] != mine]})
 
     async def software_list(self, request: web.Request) -> web.Response:
         """Installed software read from the outside (software.py): each device's programs and

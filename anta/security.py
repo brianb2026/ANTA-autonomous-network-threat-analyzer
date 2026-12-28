@@ -148,6 +148,9 @@ def validate_session(rec: dict) -> dict:
             if not re.fullmatch(r"(?:[0-9a-f]{32})?", out["tls"][k]):
                 raise InvalidRecord(f"tls.{k}: expected an MD5 hex digest")
         out["tls"]["alpn"] = [_str(a, "tls.alpn", 64) for a in (t.get("alpn") or [])[:8]]
+        v = t.get("server_version")
+        if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 0xFFFF:
+            out["tls"]["server_version"] = v  # (the version the server agreed to: checkup.py flags old ones)
         if t.get("decrypted"):
             out["tls"]["decrypted"] = True  # read with the user's TLS key log
     else:

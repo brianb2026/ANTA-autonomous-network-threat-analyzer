@@ -110,6 +110,22 @@ TOOLS.ledger = (box) => {
     box.append(ul);
   }
 
+  if (d.since) {
+    section(box, "First time", `places a device sent to that it never had since ${ledgerWhen(d.since)}, when the log starts`);
+    if (d.first_time.length) {
+      dataTable(box, "ledger-first", [
+        { label: "Device", type: "text", get: (x) => x.device },
+        { label: "To", type: "text", get: (x) => whereWent({ ...x, new: false }) },
+        { label: "Sent", type: "bytes", get: (x) => x.bytes },
+      ], d.first_time, { onRow: (e, x) => window.openHost(x.device) });
+    } else {
+      box.append(el("p", { class: "small" }, "None: every device sent only to places it had sent to before."));
+    }
+  } else if (d.devices.length) {
+    box.append(el("p", { class: "small muted" }, "The log doesn't go back before this stretch, so it can't say which "
+      + "places are new to a device yet."));
+  }
+
   section(box, "Largest single transfers out", "click a row for the device");
   dataTable(box, "ledger-largest", [
     { label: "When", type: "text", get: (x) => ledgerWhen(x.ts) },

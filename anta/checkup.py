@@ -13,15 +13,24 @@ and every value from the network is escaped.
 """
 from __future__ import annotations
 
+import contextlib
 import html
+import json
+import os
 import re
+import tempfile
 import time
+
+from .netmap import scope_of as _scope_of
 
 PRIORITY = {1: "Fix now", 2: "Fix soon", 3: "Check"}
 SOFTWARE_PRIORITY = {"vulnerable": 1, "unsupported": 1, "ending": 2, "old": 2}
 RISKY_SERVICES = {("tcp", 23): ("Telnet", "SSH"), ("tcp", 21): ("FTP", "SFTP or FTPS"),
                   ("tcp", 5900): ("VNC", "VNC through SSH or a VPN"), ("udp", 161): ("SNMP", "SNMPv3")}
 LOCAL = ("private", "link-local", "cgnat")
+OLD_TLS = {0x0300: "SSL 3.0", 0x0301: "TLS 1.0", 0x0302: "TLS 1.1"}
+HISTORY = "checkups.json"  # earlier network checkups' findings (nothing else), to compare later ones with
+KEEP = 100
 # ETSI EN 303 645 provisions a capture can say something about; the rest need the device itself.
 ETSI = [("5.1", "No universal default passwords"), ("5.3", "Keep software updated"), ("5.5", "Communicate securely"),
         ("5.6", "Minimize exposed attack surfaces"), ("5.8", "Ensure that personal data is secure")]
@@ -31,9 +40,10 @@ ETSI_UNSEEN = ("5.2 vulnerability reports, 5.4 stored secrets, 5.7 software inte
 
 
 def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: dict | None, alerts: list[dict],
-          device: str | None = None) -> dict:
+          device: str | None = None, sessions: list[dict] = ()) -> dict:
     """The report's content: findings (worst first), devices, what left, and for one device its
-    ETSI EN 303 645 evidence. `device` limits it to one address."""
+    ETSI EN 303 645 evidence. `device` limits it to one address; `sessions` (the capture's) add
+    the weaknesses a setting fixes."""
     local = {a["ip"]: a for a in assets if a.get("scope") in LOCAL}
     findings = []
 
@@ -77,6 +87,8 @@ def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: d
             a.get("headline") or "",
             "Investigate it in ANTA before closing it.", f"alert {a.get('id')}")
 
+    _hygiene(sessions, add)
+
     if device:
         findings = [f for f in findings if device in f["devices"]]
     findings.sort(key=lambda f: (f["priority"], f["devices"], f["what"]))
@@ -101,6 +113,63 @@ def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: d
         report["services"] = a.get("services") or []
         report["etsi"] = _etsi(device, findings, a, q, software)
     return report
+
+
+def _hygiene(sessions, add, scope_of=_scope_of) -> None:
+    """Weaknesses the network's own traffic shows that a setting fixes: SMB1 and old TLS on local
+    servers, name broadcasts any device can answer, WPAD lookups, and lookups that skip the
+    office's resolver."""
+    smb1, old_tls, names, wpad, out_dns, resolvers = {}, {}, {}, set(), {}, set()
+    for s in sessions:
+        src, dst, port = s.get("src_ip") or "", s.get("dst_ip") or "", s.get("dst_port")
+        mine, theirs = scope_of(src) in LOCAL, scope_of(dst)
+        head = s.get("stream_head") or {}
+        if s.get("app") == "smb" and theirs in LOCAL and head.get("s2c_from_start") and head.get("s2c", "")[8:16] == "ff534d42":
+            smb1.setdefault(dst, set()).add(src)  # (the server answered in SMB1: a client merely offering it is normal)
+        version = (s.get("tls") or {}).get("server_version")
+        if version in OLD_TLS and theirs in LOCAL:
+            old_tls[dst] = min(version, old_tls.get(dst, version))
+        if s.get("proto") == "udp" and port in (5355, 137) and mine:
+            names.setdefault(src, set()).add("LLMNR" if port == 5355 else "NetBIOS")
+        if mine and any(str(q.get("qname") or "").lower().split(".")[0] == "wpad" for q in s.get("dns") or []):
+            wpad.add(src)
+        if port in (53, 853) and mine:
+            if theirs in LOCAL:
+                resolvers.add(dst)
+            elif theirs == "public":
+                out_dns.setdefault(src, set()).add(f"{dst}{' (DNS over TLS)' if port == 853 else ''}")
+    for server, clients in smb1.items():
+        add("service", 1, [server], "SMB version 1 offered",
+            f"{server} answered {len(clients)} device{'s' if len(clients) != 1 else ''} in SMB version 1, the version "
+            "WannaCry and NotPetya spread through; Microsoft no longer installs it",
+            "Turn SMB1 off on it (on Windows: Turn Windows features on or off, SMB 1.0/CIFS); a device that speaks only "
+            "SMB1 needs updating or replacing.", f"ip.addr == {server} && smb")
+    for server, version in old_tls.items():
+        add("tls", 2, [server], f"{OLD_TLS[version]} offered",
+            f"{server} agreed to {OLD_TLS[version]}, which RFC 8996 retired: its encryption has known attacks",
+            "Turn on TLS 1.2 or 1.3 and turn the older versions off (a firmware update, if the setting isn't there).",
+            f"ip.src == {server} && tls.handshake.type == 2 && tls.record.version < 0x0303")
+    if names:
+        kinds = " and ".join(sorted(set().union(*names.values())))
+        add("hygiene", 2, list(names), f"{kinds} name broadcasts",
+            "When a name isn't in DNS, these devices ask the whole network, and any device can answer: the usual first "
+            "step of an inside attack, which then collects the Windows login hashes sent to it",
+            "Turn off LLMNR (Group Policy: Network, DNS Client, Turn off multicast name resolution) and NetBIOS over "
+            "TCP/IP, and keep every name in DNS.", "llmnr || nbns")
+    if wpad:
+        add("hygiene", 3, list(wpad), "Looks for a web proxy by name (WPAD)",
+            "Automatic proxy detection asks the network for “wpad”; where no such name is set up, whoever answers can "
+            "become these devices' web proxy", "Turn off automatic proxy detection, or add a wpad name to DNS that points "
+            "to your real proxy.", 'dns.qry.name contains "wpad"')
+    out_dns = {ip: to for ip, to in out_dns.items() if ip not in resolvers}  # (the office resolver forwarding is its job)
+    if resolvers and out_dns:
+        seen = sorted(set().union(*out_dns.values()))
+        add("hygiene", 3, list(out_dns), "Lookups that skip the office's resolver",
+            f"These devices ask resolvers outside the network directly ({', '.join(seen[:4])}"
+            f"{', …' if len(seen) > 4 else ''}), so the office resolver's filtering and logs never see those lookups",
+            "Hand out only the office resolver (DHCP), and at the firewall allow DNS out only from it.",
+            "(udp.port == 53 || tcp.port == 53 || tcp.port == 853) && !(" + " || ".join(
+                f"ip.addr == {r}" for r in sorted(resolvers)[:5]) + ")")
 
 
 def _etsi(ip: str, findings: list[dict], asset: dict, q: dict, software: dict) -> list[dict]:
@@ -131,7 +200,7 @@ def _etsi(ip: str, findings: list[dict], asset: dict, q: dict, software: dict) -
 
     weak = [f"{len(logins)} clear-text login{'s' if len(logins) != 1 else ''}"] if logins else []
     weak += [f"{clear:,} of {sent:,} bytes it sent to the internet unencrypted"] if clear else []
-    weak += [f["what"] for f in risky]
+    weak += [f["what"] for f in risky + [f for f in findings if f["kind"] == "tls"]]
     if weak:
         rows["5.5"] = ("Concern", "; ".join(weak) + ".")
     elif sent:
@@ -154,6 +223,65 @@ def _etsi(ip: str, findings: list[dict], asset: dict, q: dict, software: dict) -
     else:
         rows["5.8"] = ("Not seen in traffic", "It sent nothing to the internet while this was recorded.")
     return [{"id": pid, "title": title, "status": rows[pid][0], "evidence": rows[pid][1]} for pid, title in ETSI]
+
+
+# ------------------------------------------------------------------ earlier checkups
+
+def history(directory: str) -> list[dict]:
+    """Earlier network checkups, newest recording first: when, which capture, and their findings."""
+    try:
+        with open(os.path.join(directory, HISTORY), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    return [h for h in data if isinstance(h, dict) and isinstance(h.get("id"), str) and isinstance(h.get("findings"), list)] \
+        if isinstance(data, list) else []
+
+
+def remember(directory: str, r: dict) -> list[dict]:
+    """Keep a network checkup's findings to compare later ones with: one entry per recording (the
+    same report made again replaces it), the newest recordings kept. Returns them all."""
+    rows = history(directory)
+    if r["kind"] != "network" or not r.get("fingerprint"):
+        return rows
+    entry = {"id": r["fingerprint"][:16], "first": r["first"], "last": r["last"], "generated": r["generated"],
+             "names": r["names"], "findings": [{k: f[k] for k in ("kind", "priority", "label", "what", "devices")}
+                                               for f in r["findings"]]}
+    rows = sorted([h for h in rows if h["id"] != entry["id"]] + [entry], key=lambda h: -float(h.get("first") or 0))[:KEEP]
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".checkups-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(rows, fh)
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, os.path.join(directory, HISTORY))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    return rows
+
+
+def compare(r: dict, earlier: dict) -> dict:
+    """What changed since an earlier checkup, finding by finding and device by device: no longer
+    seen, new, and still open. (For a device report, only that device's.)"""
+    def pairs(findings):
+        return {(str(f.get("kind")), str(f.get("what")), str(d)): f for f in findings if isinstance(f, dict)
+                for d in f.get("devices") or [] if not r["device"] or d == r["device"]}
+
+    def group(keys, source):
+        out = {}
+        for k in sorted(keys):
+            f = source[k]
+            g = out.setdefault(k[:2], {"what": k[1], "label": str(f.get("label") or ""), "priority": f.get("priority"),
+                                       "devices": []})
+            g["devices"].append(k[2])
+        return sorted(out.values(), key=lambda g: (str(g["priority"]), g["what"]))
+
+    old, now = pairs(earlier["findings"]), pairs(r["findings"])
+    return {"first": earlier.get("first"), "names": [str(n) for n in earlier.get("names") or []],
+            "gone": group(old.keys() - now.keys(), old), "new": group(now.keys() - old.keys(), now),
+            "still": group(old.keys() & now.keys(), now)}
 
 
 # ------------------------------------------------------------------ HTML
@@ -215,11 +343,23 @@ def render(r: dict) -> str:
             ["System", e(f.get("os") or "—")], ["Maker (from its network card)", e(f.get("vendor") or "—")],
             ["Network card", f"<code>{e(', '.join(f.get('macs') or []) or '—')}</code>"],
             ["Services it offers", e(", ".join(r["services"]) or "none seen")]]))
+    if r.get("since"):
+        c = r["since"]
+        out.append(f"<h2>Since the checkup of {_when(c['first'])}</h2><p class=small>Compared with the recording "
+                   f"{e(', '.join(c['names']))}. A finding no longer seen is fixed, or its device was off or quiet this "
+                   "time.</p>")
+        rows = [[change, f"<span class=p{e(str(g['priority']))}>{e(g['label'])}</span>", e(g["what"]),
+                 "<br>".join(f"<code class=ip>{e(d)}</code>" for d in g["devices"][:10])
+                 + (f"<br>and {len(g['devices']) - 10} more" if len(g["devices"]) > 10 else "")]
+                for change, key in (("No longer seen", "gone"), ("New", "new"), ("Still open", "still")) for g in c[key]]
+        out.append(_table(["Change", "Priority", "What", "Device"], rows) if rows else
+                   "<p>Nothing was found either time.</p>")
     out.append("<h2>What to fix</h2>")
     if r["findings"]:
         out.append(_table(["Priority", "Device", "What", "Why", "What to do", "Evidence"], [
             [f"<span class=p{x['priority']}>{e(x['label'])}</span>",
-             "<br>".join(f"<code class=ip>{e(d)}</code>" for d in x["devices"]),
+             "<br>".join(f"<code class=ip>{e(d)}</code>" for d in x["devices"][:10])
+             + (f"<br>and {len(x['devices']) - 10} more" if len(x["devices"]) > 10 else ""),
              e(x["what"]), e(x["why"]), e(x["fix"]), f"<code>{e(x['evidence'])}</code>"] for x in r["findings"]]))
     else:
         out.append("<p>Nothing needing a fix was found in this capture.</p>")

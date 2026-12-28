@@ -133,6 +133,48 @@ def _day(ts: float) -> datetime.date:
     return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).date()
 
 
+def _out(rec: dict, scope_of):
+    """What one live flow-log line says left the network: (device, where, bytes, encrypted, via,
+    the outside address), with names looked up through the office resolver as (..., None)."""
+    if rec.get("type") not in (None, "other") or rec.get("replayed"):
+        return
+    src, dst = str(rec.get("src") or ""), str(rec.get("dst") or "")
+    if scope_of(src) in DEVICE and scope_of(dst) in LOCAL and rec.get("dns"):
+        # Names looked up through the office resolver: it passes them on, so data can leave in them.
+        for q in rec["dns"]:
+            n = dns_room(str(q.get("query") or ""))
+            if n:
+                yield src, registered_domain(str(q["query"])), n, False, "name lookups", None
+    for me, peer, sent in ((src, dst, rec.get("orig_bytes")), (dst, src, rec.get("resp_bytes"))):
+        sent = int(sent or 0)
+        if not sent or scope_of(me) not in DEVICE or scope_of(peer) in LOCAL:
+            continue
+        where = (dest_name(rec) if me == src else "") or peer  # (an incoming connection names the device itself)
+        enc = bool(rec.get("tls")) or str(rec.get("service") or "").lower() in ENCRYPTED_APPS
+        yield me, where, sent, enc, "" if rec.get("type") is None else str(rec.get("service") or ""), peer
+
+
+def _seen(directory: str, name: str, scope_of) -> dict:
+    """{(device, where): the first time it sent there} in one file, remembered until the file changes."""
+    path = os.path.join(directory, name)
+    st = os.stat(path)
+    key = ("seen", st.st_size, st.st_mtime_ns, scope_of)
+    with _cache_lock:
+        hit = _cache.get(path + "\0seen")
+    if hit and hit[0] == key:
+        return hit[1]
+    seen: dict = {}
+    for _, rec, problem in _lines(path):
+        if rec is None or problem in ("changed", "unreadable"):
+            continue
+        ts = float(rec.get("ts") or 0)
+        for me, where, *_ in _out(rec, scope_of):
+            seen[(me, where)] = min(ts, seen.get((me, where), ts))
+    with _cache_lock:
+        _cache[path + "\0seen"] = (key, seen)
+    return seen
+
+
 def answer(directory: str, first: float, last: float, scope_of=_scope_of) -> dict:
     """What left between `first` and `last`, whether the record is intact, and whether the
     recorder was running all along."""
@@ -151,29 +193,17 @@ def answer(directory: str, first: float, last: float, scope_of=_scope_of) -> dic
                 if first <= ts <= last:
                     beats.append((ts, int(rec.get("dropped") or 0)))
                 continue
-            overlaps = first <= ts <= last or ts < first <= ts + float(rec.get("duration") or 0)
-            if rec.get("type") not in (None, "other") or rec.get("replayed") or not overlaps:
+            if not (first <= ts <= last or ts < first <= ts + float(rec.get("duration") or 0)):
                 continue
-            src, dst = str(rec.get("src") or ""), str(rec.get("dst") or "")
-            if scope_of(src) in DEVICE and scope_of(dst) in LOCAL and rec.get("dns"):
-                # Names looked up through the office resolver: it passes them on, so data can leave in them.
-                d = out.setdefault(src, {"ip": src, "sent": 0, "encrypted": 0, "connections": 0, "in_names": 0, "to": {}})
-                for q in rec["dns"]:
-                    n = dns_room(str(q.get("query") or ""))
-                    if n:
-                        d["in_names"] += n
-                        add_to(d["to"], registered_domain(str(q["query"])), n, False, "name lookups")
-            for me, peer, sent in ((src, dst, rec.get("orig_bytes")), (dst, src, rec.get("resp_bytes"))):
-                sent = int(sent or 0)
-                if not sent or scope_of(me) not in DEVICE or scope_of(peer) in LOCAL:
-                    continue
-                where = (dest_name(rec) if me == src else "") or peer  # (an incoming connection names the device itself)
-                enc = bool(rec.get("tls")) or str(rec.get("service") or "").lower() in ENCRYPTED_APPS
+            for me, where, sent, enc, via, peer in _out(rec, scope_of):
                 d = out.setdefault(me, {"ip": me, "sent": 0, "encrypted": 0, "connections": 0, "in_names": 0, "to": {}})
+                add_to(d["to"], where, sent, enc, via)
+                if peer is None:
+                    d["in_names"] += sent
+                    continue
                 d["sent"] += sent
                 d["encrypted"] += sent if enc else 0
                 d["connections"] += 1
-                add_to(d["to"], where, sent, enc, "" if rec.get("type") is None else str(rec.get("service") or ""))
                 largest.append({"ts": ts, "device": me, "to": where, "address": peer, "bytes": sent, "encrypted": enc,
                                 "service": rec.get("service") or "", "uid": rec.get("uid")})
                 if len(largest) > 400:
@@ -194,11 +224,21 @@ def answer(directory: str, first: float, last: float, scope_of=_scope_of) -> dic
     for d in out.values():
         for w in d["to"]:
             users[w] = users.get(w, 0) + 1
-    devices = []
+    # First time: places a device had never sent to in the log before this stretch (a leak's new home).
+    earliest: dict = {}
+    for name in _files(directory):
+        for k, ts in _seen(directory, name, scope_of).items():
+            earliest[k] = min(ts, earliest.get(k, ts))
+    since = min(earliest.values(), default=None)
+    remembers = since is not None and since < first
+    devices, fresh = [], []
     for d in out.values():
         for w, t in d["to"].items():
             t["devices"] = users[w]
-        d["to"] = sorted(d["to"].values(), key=lambda t: (t["devices"] > 1, -t["bytes"]))[:10]
+            t["new"] = remembers and earliest.get((d["ip"], w), first) >= first
+            if t["new"]:
+                fresh.append({"device": d["ip"], **t})
+        d["to"] = sorted(d["to"].values(), key=lambda t: (t["devices"] > 1, not t["new"], -t["bytes"]))[:10]
         devices.append(d)
     devices.sort(key=lambda d: -(d["sent"] + d["in_names"]))
     return {
@@ -206,6 +246,8 @@ def answer(directory: str, first: float, last: float, scope_of=_scope_of) -> dic
         "heartbeats": len(beats), "gaps": gaps[:100], "covered": covered, "missed_packets": missed,
         "coverage": covered / (last - first) if last > first else 0.0,
         "devices": devices[:500], "largest": sorted(largest, key=lambda x: -x["bytes"])[:25],
+        "since": since if remembers else None,
+        "first_time": sorted(fresh, key=lambda t: (t["devices"] > 1, -t["bytes"]))[:50],
         "totals": {"sent": sum(d["sent"] for d in devices), "encrypted": sum(d["encrypted"] for d in devices),
                    "in_names": sum(d["in_names"] for d in devices),
                    "devices": len(devices)},
