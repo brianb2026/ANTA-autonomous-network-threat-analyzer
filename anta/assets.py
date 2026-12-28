@@ -221,6 +221,7 @@ def build(stats: dict, graph: dict, host_apps: dict | None = None, geo=None, ale
             "macs": own_macs, "vendor": node.get("vendor"), "scope": node.get("scope"), "device": device,
             "role": node.get("role"), "iot": bool(iot), "iot_evidence": iot, "os": os_label, "os_family": family,
             "os_evidence": os_evidence[:6], "services": [f"{s['name']} ({s['proto'].upper()} {s['port']})" for s in services][:12],
+            "ports": [[s["proto"], s["port"]] for s in services][:64],
             "apps_used": sorted((apps.get("uses") or {}), key=lambda a: -apps["uses"][a])[:10],
             "apps_served": sorted((apps.get("serves") or {}), key=lambda a: -apps["serves"][a])[:10],
             "users": node.get("users") or [], "domains": node.get("domains") or [],

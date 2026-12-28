@@ -164,12 +164,15 @@ def test_a_host_is_judged_against_its_own_history():
 
 # --------------------------------------------------------- flow logs, settings
 
-def test_flow_log_writes_private_daily_files_and_prunes(tmp_path):
+def test_flow_log_writes_private_daily_files_and_prunes(tmp_path, monkeypatch):
     log = flowlog.FlowLog(str(tmp_path / "flows"), days=2, max_mb=1)
-    old = session(start=datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc).timestamp())
-    new = session(start=datetime.datetime(2026, 10, 9, tzinfo=datetime.timezone.utc).timestamp(),
-                  tcp={"handshake": True, "closed": True}, app="tls", tls={"sni": "x.example", "ja4": "t13d"})
+    day1 = datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc).timestamp()
+    day9 = datetime.datetime(2026, 10, 9, tzinfo=datetime.timezone.utc).timestamp()
+    old = session(start=day1)
+    new = session(start=day9, tcp={"handshake": True, "closed": True}, app="tls", tls={"sni": "x.example", "ja4": "t13d"})
+    monkeypatch.setattr(flowlog, "_now", lambda: day1 + 20)  # (files go by the day each line is written)
     log.write(old)
+    monkeypatch.setattr(flowlog, "_now", lambda: day9 + 20)
     log.write(new)
     log.close()
     names = [f["name"] for f in log.files()]

@@ -187,7 +187,10 @@ class Walk:
                     return
                 order = "<" if bom == b"\x4d\x3c\x2b\x1a" else ">"
                 total = struct.unpack(order + "I", hdr[4:8])[0]
-                body = bom + fh.read(max(0, total - 16))
+                if total < 28 or total > 0x4000000 or total % 4:  # (28: the smallest section header)
+                    self.issue("bad_block", f"after frame {self.frame} (a section header of {total} bytes)")
+                    return
+                body = bom + fh.read(total - 16)
                 tsres, snaps = [], []
                 self.sections += 1
             else:
