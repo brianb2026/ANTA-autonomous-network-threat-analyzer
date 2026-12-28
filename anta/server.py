@@ -13,6 +13,7 @@ Security model
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hmac
 import ipaddress
@@ -2015,9 +2016,27 @@ class Dashboard:
             r["since"] = checkup.compare(r, earlier)
         mine = (r.get("fingerprint") or "")[:16]
         same = [h for h in past if h["id"] != mine and (not r["site"] or str(h.get("site") or "").lower() == r["site"].lower())]
-        return {"report": r, "html": checkup.render(r), "file_name": checkup.file_name(r),
+        logo = await loop.run_in_executor(None, checkup.load_logo, self.prefs_dir)
+        by = self.settings["report_by"]
+        return {"report": r, "html": checkup.render(r, by, logo), "file_name": checkup.file_name(r),
+                "brand": {"by": by, "logo": logo is not None},
                 "history": [{"id": h["id"], "first": h.get("first"), "names": h.get("names") or [], "site": h.get("site") or "",
                              "findings": len(h["findings"])} for h in same]}
+
+    async def put_report_logo(self, request: web.Request) -> web.Response:
+        """The logo on checkup reports: {"data": base64 of a PNG or JPEG} sets it, {"data": null} removes it."""
+        data = (await self._body(request)).get("data")
+        try:
+            raw = None if data is None else base64.b64decode(data, validate=True)
+        except (TypeError, ValueError):
+            return json_response({"error": "the logo must be base64"}, status=400)
+        try:
+            checkup.save_logo(self.prefs_dir, raw)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except OSError:
+            return json_response({"error": "could not save the logo"}, status=500)
+        return json_response({"logo": data is not None})
 
     async def software_list(self, request: web.Request) -> web.Response:
         """Installed software read from the outside (software.py): each device's programs and
@@ -2608,6 +2627,7 @@ class Dashboard:
         app.router.add_post("/api/alerts/{id}/review", self.review_alert)
         app.router.add_post("/api/intel/change", self.intel_change)
         app.router.add_post("/api/intel/recheck", self.intel_recheck)
+        app.router.add_put("/api/report/logo", self.put_report_logo)
         app.router.add_get("/api/settings", self.get_settings)
         app.router.add_put("/api/settings", self.put_settings)
         app.router.add_get("/api/recordings", self.list_recordings)

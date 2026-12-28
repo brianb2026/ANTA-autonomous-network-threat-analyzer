@@ -91,6 +91,40 @@ TOOLS.checkup = (box) => {
     { label: "Why", type: "text", get: (x) => x.why },
     { label: "What to do", type: "text", get: (x) => x.fix },
   ], r.findings, { onRow: (e, x) => { if (!x.evidence.startsWith("alert ")) RX.showPackets(x.evidence); } });
+  // Who made the report: an IT provider's name and logo on every report they hand over.
+  const brand = el("details", { class: "lint-passed" });
+  brand.append(el("summary", {}, d.brand.by || d.brand.logo ? `Reports show ${d.brand.by ? `“${d.brand.by}”` : "your logo"}`
+    : "Put your name and logo on reports"));
+  const by = el("input", { type: "text", maxlength: "80", placeholder: "Your company's name", size: "28" });
+  by.value = d.brand.by;
+  const note = el("span", { class: "small muted" });
+  const done = () => { invForget("checkup"); RX.rerender(); };
+  by.addEventListener("change", async () => {
+    try { await api("/api/settings", "PUT", { settings: { report_by: by.value } }); done(); } catch (err) { note.textContent = err.message; }
+  });
+  const logo = el("input", { type: "file", accept: "image/png,image/jpeg" });
+  logo.addEventListener("change", () => {
+    const f = logo.files[0];
+    if (!f) return;
+    if (f.size > 256 * 1024) { note.textContent = "That image is over 256 KB."; return; }
+    const rd = new FileReader();
+    rd.onload = async () => {
+      try { await api("/api/report/logo", "PUT", { data: String(rd.result).split(",")[1] || "" }); done(); } catch (err) { note.textContent = err.message; }
+    };
+    rd.readAsDataURL(f);
+  });
+  const nl = el("label", { class: "small" }, "Name ");
+  nl.append(by);
+  const ll = el("label", { class: "small" }, "Logo (PNG or JPEG) ");
+  ll.append(logo);
+  brand.append(nl, ll);
+  if (d.brand.logo) {
+    const rm = el("button", { type: "button", class: "tb small" }, "Remove the logo");
+    rm.addEventListener("click", async () => { await api("/api/report/logo", "PUT", { data: null }); done(); });
+    brand.append(rm);
+  }
+  brand.append(note);
+  box.append(brand);
   box.append(el("p", { class: "muted small" }, `The saved report also lists ${r.kind === "device" ? "what the device sent out "
     + "and where" : "every device and what each sent out and where"}, and the recording's SHA-256: ${r.fingerprint || "none (live capture)"}.`));
 };

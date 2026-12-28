@@ -206,3 +206,36 @@ def test_sites_keep_clients_apart(engine, tmp_path, monkeypatch):
     assert again["report"]["site"] == "Acme Dental" and "Network checkup: Acme Dental" in again["html"]
     assert again["file_name"] == "network_checkup_Acme_Dental_network.html"
     assert checkup.clean_site(" Bolt\x00 Law\n" + "x" * 99) == ("Bolt Law" + "x" * 99)[:80]
+
+
+def test_your_name_and_logo_on_reports(engine, tmp_path, monkeypatch):
+    """An IT provider's name and logo go on every report; the logo must really be a PNG or JPEG
+    of at most 256 KB, and is kept owner-only."""
+    import base64
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+    path = tmp_path / "office.pcap"
+    samples.write_pcap(str(path), samples.hygiene_lab())
+    png = b"\x89PNG\r\n\x1a\n" + bytes(64)
+
+    async def go():
+        dash, c = await make_client()
+        try:
+            dash.packets.reset(str(path))
+            put = lambda data: c.put("/api/report/logo", headers=AUTH, json={"data": data})  # noqa: E731
+            refused = [(await put(x)).status for x in ("not base64!", base64.b64encode(b"<svg onload=x>").decode(),
+                                                      base64.b64encode(png + bytes(256 * 1024)).decode(), 7)]
+            assert (await put(base64.b64encode(png).decode())).status == 200
+            assert os.stat(os.path.join(dash.prefs_dir, checkup.LOGO)).st_mode & 0o777 == 0o600
+            await c.put("/api/settings", headers=AUTH, json={"settings": {"report_by": "Northside IT\n<b>"}})
+            branded = await (await c.get("/api/checkup", headers=AUTH)).json()
+            assert (await put(None)).status == 200
+            plain = await (await c.get("/api/checkup", headers=AUTH)).json()
+            return refused, branded, plain, dash.prefs_dir
+        finally:
+            await c.close()
+    refused, branded, plain, prefs = asyncio.run(go())
+    assert refused == [400, 400, 400, 400]
+    assert branded["brand"] == {"by": "Northside IT<b>", "logo": True}
+    assert "by Northside IT&lt;b&gt;" in branded["html"] and 'src="data:image/png;base64,' in branded["html"]
+    assert plain["brand"]["logo"] is False and "data:image" not in plain["html"]
+    assert not os.path.exists(os.path.join(prefs, checkup.LOGO))

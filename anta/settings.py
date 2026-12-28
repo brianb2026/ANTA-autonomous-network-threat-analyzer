@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import tempfile
 
 from . import paths
@@ -16,9 +17,11 @@ DEFAULTS = {
     "flowlog_max_mb": 1024,     # and at most this much in total
     "ring_segment_mb": 256,     # a live recording rotates to a new segment at this size
     "ring_segments": 8,         # older segments kept (the rolling buffer is segment_mb x segments)
+    "report_by": "",            # who made the checkup reports (an IT provider's name), shown on each
 }
 LIMITS = {"flowlog_days": (1, 3650), "flowlog_max_mb": (10, 1_000_000), "ring_segment_mb": (16, 65536),
           "ring_segments": (1, 1000)}
+TEXT_LIMITS = {"report_by": 80}  # text settings: their longest length
 
 
 def path() -> str:
@@ -33,6 +36,9 @@ def validate(values: dict) -> dict:
         v = values[k]
         if isinstance(default, bool):
             out[k] = bool(v)
+        elif isinstance(default, str):
+            if isinstance(v, str):
+                out[k] = re.sub(r"[\x00-\x1f\x7f]", "", v).strip()[:TEXT_LIMITS[k]]
         elif isinstance(v, (int, float)) and not isinstance(v, bool):
             lo, hi = LIMITS[k]
             out[k] = int(min(max(v, lo), hi))

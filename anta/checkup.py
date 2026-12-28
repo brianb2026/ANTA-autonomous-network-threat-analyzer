@@ -13,6 +13,7 @@ and every value from the network is escaped.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import html
 import json
@@ -34,6 +35,7 @@ EXPOSED = {3389: "Remote Desktop", 445: "Windows file sharing (SMB)", 139: "Wind
            23: "Telnet", 21: "FTP", 5985: "Windows remote management", 5986: "Windows remote management",
            3306: "MySQL", 5432: "PostgreSQL", 1433: "SQL Server", 27017: "MongoDB", 6379: "Redis", 9200: "Elasticsearch"}
 WEB_PORTS = {80: "A web server", 443: "A web server", 8080: "A web server", 8443: "A web server"}
+LOGO, LOGO_MAX = "report-logo", 256 * 1024  # the provider's logo on every report (PNG or JPEG)
 HISTORY = "checkups.json"  # earlier network checkups' findings (nothing else), to compare later ones with
 KEEP = 100
 # ETSI EN 303 645 provisions a capture can say something about; the rest need the device itself.
@@ -287,6 +289,43 @@ def remember(directory: str, r: dict) -> list[dict]:
     return rows
 
 
+def _logo_type(data: bytes) -> str | None:
+    return "image/png" if data.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg" if data.startswith(b"\xff\xd8\xff") else None
+
+
+def save_logo(directory: str, data: bytes | None) -> None:
+    """Keep (or with None, remove) the logo shown on reports: a PNG or JPEG of at most 256 KB."""
+    path = os.path.join(directory, LOGO)
+    if data is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        return
+    if len(data) > LOGO_MAX or not _logo_type(data):
+        raise ValueError("the logo must be a PNG or JPEG of at most 256 KB")
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".logo-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def load_logo(directory: str) -> tuple[str, bytes] | None:
+    """(its type, its bytes), checked again as it is read."""
+    try:
+        with open(os.path.join(directory, LOGO), "rb") as fh:
+            data = fh.read(LOGO_MAX + 1)
+    except OSError:
+        return None
+    kind = _logo_type(data)
+    return (kind, data) if kind and len(data) <= LOGO_MAX else None
+
+
 def compare(r: dict, earlier: dict) -> dict:
     """What changed since an earlier checkup, finding by finding and device by device: no longer
     seen, new, and still open. (For a device report, only that device's.)"""
@@ -320,7 +359,7 @@ th,td{border:1px solid #ddd;padding:5px 7px;text-align:left;vertical-align:top}t
 code{font:12px ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}.p1{color:#b3261e;font-weight:600}
 .p2{color:#8a5a00;font-weight:600}.tiles{display:flex;gap:12px;flex-wrap:wrap}
 .tile{border:1px solid #ccc;padding:8px 12px;min-width:120px}
-.tile b{display:block;font-size:20px}@media print{body{margin:0}h2{break-after:avoid}tr{break-inside:avoid}}"""
+.tile b{display:block;font-size:20px}.brand img{max-height:56px;max-width:240px}@media print{body{margin:0}h2{break-after:avoid}tr{break-inside:avoid}}"""
 
 
 def _when(t) -> str:
@@ -349,15 +388,18 @@ def _table(head: list[str], rows: list[list[str]]) -> str:
             + "</table></div>")
 
 
-def render(r: dict) -> str:
-    """The report as one self-contained HTML page (print it to PDF from any browser)."""
+def render(r: dict, by: str = "", logo: tuple[str, bytes] | None = None) -> str:
+    """The report as one self-contained HTML page (print it to PDF from any browser), with who made
+    it and their logo, if set."""
     e = html.escape
     title = (f"Device report: {r['device']}" if r["kind"] == "device" else "Network checkup") + \
         (f": {r['site']}" if r.get("site") else "")
     out = [f"<!doctype html><html lang=en><head><meta charset=utf-8><title>{e(title)}</title><style>{CSS}</style></head><body>",
+           (f"<p class=brand><img alt=\"{e(by)}\" src=\"data:{logo[0]};base64,{base64.b64encode(logo[1]).decode()}\"></p>"
+            if logo else ""),
            f"<h1>{e(title)}</h1><p class=muted>{e(', '.join(r['names']))} · "
            f"recorded {_when(r['first'])} to {_when(r['last'])} · "
-           f"report made {_when(r['generated'])}</p>"]
+           f"report made {_when(r['generated'])}{f' by {e(by)}' if by else ''}</p>"]
     c = r["counts"]
     out.append(f"<div class=tiles><div class=tile><b>{c[1]}</b>to fix now</div><div class=tile><b>{c[2]}</b>to fix soon</div>"
                f"<div class=tile><b>{len(r['devices'])}</b>device{'s' if len(r['devices']) != 1 else ''}</div></div>")
