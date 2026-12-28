@@ -258,3 +258,28 @@ def test_a_server_certificate_is_checked():
     assert out == {"subject": "x" * 128, "issuer": "CA", "not_before": 1, "not_after": 2, "self_signed": False}
     for bad in ({**good, "not_after": "2"}, {**good, "not_before": True}, {**good, "not_after": 2 ** 50}, "cert"):
         assert "cert" not in validate_session({**base, "tls": {"cert": bad}})["tls"]
+
+
+def test_connection_health():
+    """Each local device's packets sent again, attempts never answered or refused, and typical round
+    trip to the internet; losing 5% or more of 200+ packets goes on the fix list. A connection whose
+    start wasn't recorded isn't a failed attempt."""
+    def tcp(src, dst, packets, resent, handshake=True, rst=False, answered=True, payload=100, rtt=None):
+        return {"proto": "tcp", "src_ip": src, "dst_ip": dst, "c2s": {"packets": packets // 2, "payload_bytes": payload},
+                "s2c": {"packets": packets - packets // 2 if answered else 0},
+                "tcp": {"handshake": handshake, "rst": rst, "retransmissions": resent, "syn_rtt_ms": rtt}}
+    sessions = [tcp("192.168.1.5", "93.184.216.34", 300, 30, rtt=r) for r in (20.0, 40.0, 900.0)]  # (Wi-Fi far away)
+    sessions += [tcp("192.168.1.6", "93.184.216.34", 1000, 2, rtt=15.0), tcp("192.168.1.6", "192.168.1.7", 100, 0),
+                 tcp("192.168.1.6", "93.184.216.35", 2, 0, handshake=False, answered=False, payload=0),  # nobody answered
+                 tcp("192.168.1.6", "192.168.1.7", 2, 0, handshake=False, rst=True, payload=0),          # refused
+                 tcp("192.168.1.6", "93.184.216.36", 40, 0, handshake=False, answered=False)]  # (began before; one side seen)
+    r = checkup.build([], {}, {}, {}, None, [], None, sessions)
+    rows = {h["ip"]: h for h in r["health"]}
+    assert [h["ip"] for h in r["health"]] == ["192.168.1.5", "192.168.1.6", "192.168.1.7"]
+    assert (rows["192.168.1.5"]["resent_pct"], rows["192.168.1.5"]["rtt_ms"]) == (10.0, 40.0)
+    assert (rows["192.168.1.6"]["failed"], rows["192.168.1.6"]["connections"], rows["192.168.1.7"]["connections"]) == (2, 5, 2)
+    assert [(f["what"], f["devices"], f["priority"]) for f in r["findings"]] == \
+        [("Connections keep losing packets", ["192.168.1.5"], 3)]
+    assert "Connection health" in checkup.render(r)
+    one = checkup.build([], {}, {}, {}, None, [], "192.168.1.6", sessions)
+    assert [h["ip"] for h in one["health"]] == ["192.168.1.6"] and not one["findings"]

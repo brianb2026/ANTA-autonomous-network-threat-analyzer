@@ -95,6 +95,7 @@ def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: d
             "Investigate it in ANTA before closing it.", f"alert {a.get('id')}")
 
     _hygiene(sessions, add)
+    health = _health(sessions, add)
 
     if device:
         findings = [f for f in findings if device in f["devices"]]
@@ -112,6 +113,7 @@ def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: d
         "devices": [{k: a.get(k) for k in ("ip", "name", "device", "os", "vendor", "macs")} for a in local.values()
                     if not device or a["ip"] == device],
         "left": left[:200],
+        "health": [h for h in health if not device or h["ip"] == device][:50],
     }
     if device:
         a = local.get(device) or next((x for x in assets if x["ip"] == device), {})
@@ -120,6 +122,39 @@ def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: d
         report["services"] = a.get("services") or []
         report["etsi"] = _etsi(device, findings, a, q, software)
     return report
+
+
+def _health(sessions, add, scope_of=_scope_of) -> list[dict]:
+    """Each local device's TCP connections: how many packets had to be sent again, how many
+    attempts were never answered or were refused, and its typical round trip to the internet.
+    Losing many packets is on the fix list."""
+    rows = {}
+    for s in sessions:
+        if s.get("proto") != "tcp":
+            continue
+        t, up, down = s.get("tcp") or {}, s.get("c2s") or {}, s.get("s2c") or {}
+        packets = int(up.get("packets") or 0) + int(down.get("packets") or 0)
+        failed = not t.get("handshake") and not up.get("payload_bytes") and (t.get("rst") or not down.get("packets"))
+        for ip in {s.get("src_ip"), s.get("dst_ip")}:
+            if ip and scope_of(ip) in LOCAL:
+                r = rows.setdefault(ip, {"ip": ip, "connections": 0, "packets": 0, "resent": 0, "failed": 0, "rtts": []})
+                r["connections"] += 1
+                r["packets"] += packets
+                r["resent"] += int(t.get("retransmissions") or 0)
+                r["failed"] += bool(failed)
+                if ip == s.get("src_ip") and scope_of(s.get("dst_ip") or "") == "public" and t.get("syn_rtt_ms") is not None:
+                    r["rtts"].append(float(t["syn_rtt_ms"]))
+    for r in rows.values():
+        rtts = sorted(r.pop("rtts"))
+        r["rtt_ms"] = rtts[len(rtts) // 2] if rtts else None
+        r["resent_pct"] = round(100 * r["resent"] / r["packets"], 1) if r["packets"] else 0.0
+        if r["packets"] >= 200 and r["resent"] >= 0.05 * r["packets"]:
+            add("health", 3, [r["ip"]], "Connections keep losing packets",
+                f"{r['resent_pct']}% of the packets in {r['ip']}'s connections had to be sent again (on a healthy network, "
+                "under 1%): calls stutter, and pages and file copies crawl",
+                "Check its Wi-Fi signal (move it or the access point closer) or its cable and switch port; if most "
+                "devices show it, check the router and the internet line.", f"ip.addr == {r['ip']} && tcp.analysis.retransmission")
+    return sorted(rows.values(), key=lambda r: (-r["resent_pct"], -r["failed"], r["ip"]))
 
 
 def _hygiene(sessions, add, scope_of=_scope_of) -> None:
@@ -468,6 +503,14 @@ def render(r: dict, by: str = "", logo: tuple[str, bytes] | None = None) -> str:
              f"{d['connections']:,}", "<br>".join(_where(t) for t in d["to"][:5]) or "—"] for d in r["left"]]))
     else:
         out.append("<p>Nothing was sent to the internet while this was recorded.</p>")
+    if r.get("health"):
+        out.append("<h2>Connection health</h2><p class=small>Each device's connections: how many packets had to be sent again "
+                   "(on a healthy network, under 1%), attempts nobody answered or that were refused, and the typical time to "
+                   "reach a server on the internet.</p>" + _table(
+                       ["Device", "Connections", "Packets sent again", "Not answered or refused", "Round trip to the internet"], [
+                           [f"<code class=ip>{e(h['ip'])}</code>", f"{h['connections']:,}", f"{h['resent_pct']}%",
+                            f"{h['failed']:,}", f"{h['rtt_ms']:.0f} ms" if h["rtt_ms"] is not None else "—"]
+                           for h in r["health"][:20]]))
     out.append("<h2>How this was made</h2><p class=small>ANTA read a recording of the network's traffic and sent nothing to any "
                "device. It sees only what crossed the point where the recording was made, and passwords are never kept. "
                "Each finding's evidence is a filter that shows the packets behind it.</p>")

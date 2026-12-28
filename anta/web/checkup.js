@@ -91,6 +91,16 @@ TOOLS.checkup = (box) => {
     { label: "Why", type: "text", get: (x) => x.why },
     { label: "What to do", type: "text", get: (x) => x.fix },
   ], r.findings, { onRow: (e, x) => { if (!x.evidence.startsWith("alert ")) RX.showPackets(x.evidence); } });
+  if (r.health.length) {
+    section(box, "Connection health", "packets sent again (healthy: under 1%), attempts not answered, time to the internet");
+    dataTable(box, "checkup-health", [
+      { label: "Device", type: "text", get: (x) => x.ip },
+      { label: "Connections", type: "num", get: (x) => x.connections },
+      { label: "Sent again", type: "pct", get: (x) => x.resent / Math.max(x.packets, 1) },
+      { label: "Not answered or refused", type: "num", get: (x) => x.failed },
+      { label: "Round trip to the internet (ms)", type: "num", get: (x) => (x.rtt_ms === null ? null : Math.round(x.rtt_ms)) },
+    ], r.health, { onRow: (e, x) => RX.showPackets(`ip.addr == ${x.ip} && tcp.analysis.retransmission`) });
+  }
   // Who made the report: an IT provider's name and logo on every report they hand over.
   const brand = el("details", { class: "lint-passed" });
   brand.append(el("summary", {}, d.brand.by || d.brand.logo ? `Reports show ${d.brand.by ? `“${d.brand.by}”` : "your logo"}`
