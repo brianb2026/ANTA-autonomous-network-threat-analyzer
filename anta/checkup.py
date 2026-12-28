@@ -13,6 +13,7 @@ and every value from the network is escaped.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import html
 import json
@@ -21,6 +22,7 @@ import re
 import tempfile
 import time
 
+from . import paths
 from .netmap import scope_of as _scope_of
 
 PRIORITY = {1: "Fix now", 2: "Fix soon", 3: "Check"}
@@ -29,6 +31,12 @@ RISKY_SERVICES = {("tcp", 23): ("Telnet", "SSH"), ("tcp", 21): ("FTP", "SFTP or 
                   ("tcp", 5900): ("VNC", "VNC through SSH or a VPN"), ("udp", 161): ("SNMP", "SNMPv3")}
 LOCAL = ("private", "link-local", "cgnat")
 OLD_TLS = {0x0300: "SSL 3.0", 0x0301: "TLS 1.0", 0x0302: "TLS 1.1"}
+# Services that must not answer the internet (fix now); web servers often should (check); anything else: fix soon.
+EXPOSED = {3389: "Remote Desktop", 445: "Windows file sharing (SMB)", 139: "Windows file sharing (SMB)", 5900: "VNC",
+           23: "Telnet", 21: "FTP", 5985: "Windows remote management", 5986: "Windows remote management",
+           3306: "MySQL", 5432: "PostgreSQL", 1433: "SQL Server", 27017: "MongoDB", 6379: "Redis", 9200: "Elasticsearch"}
+WEB_PORTS = {80: "A web server", 443: "A web server", 8080: "A web server", 8443: "A web server"}
+LOGO, LOGO_MAX = "report-logo", 256 * 1024  # the provider's logo on every report (PNG or JPEG)
 HISTORY = "checkups.json"  # earlier network checkups' findings (nothing else), to compare later ones with
 KEEP = 100
 # ETSI EN 303 645 provisions a capture can say something about; the rest need the device itself.
@@ -88,6 +96,7 @@ def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: d
             "Investigate it in ANTA before closing it.", f"alert {a.get('id')}")
 
     _hygiene(sessions, add)
+    health = _health(sessions, add)
 
     if device:
         findings = [f for f in findings if device in f["devices"]]
@@ -105,6 +114,7 @@ def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: d
         "devices": [{k: a.get(k) for k in ("ip", "name", "device", "os", "vendor", "macs")} for a in local.values()
                     if not device or a["ip"] == device],
         "left": left[:200],
+        "health": [h for h in health if not device or h["ip"] == device][:50],
     }
     if device:
         a = local.get(device) or next((x for x in assets if x["ip"] == device), {})
@@ -115,20 +125,58 @@ def build(assets: list[dict], software: dict, logins: dict, quiet: dict, seal: d
     return report
 
 
+def _health(sessions, add, scope_of=_scope_of) -> list[dict]:
+    """Each local device's TCP connections: how many packets had to be sent again, how many
+    attempts were never answered or were refused, and its typical round trip to the internet.
+    Losing many packets is on the fix list."""
+    rows = {}
+    for s in sessions:
+        if s.get("proto") != "tcp":
+            continue
+        t, up, down = s.get("tcp") or {}, s.get("c2s") or {}, s.get("s2c") or {}
+        packets = int(up.get("packets") or 0) + int(down.get("packets") or 0)
+        failed = not t.get("handshake") and not up.get("payload_bytes") and (t.get("rst") or not down.get("packets"))
+        for ip in {s.get("src_ip"), s.get("dst_ip")}:
+            if ip and scope_of(ip) in LOCAL:
+                r = rows.setdefault(ip, {"ip": ip, "connections": 0, "packets": 0, "resent": 0, "failed": 0, "rtts": []})
+                r["connections"] += 1
+                r["packets"] += packets
+                r["resent"] += int(t.get("retransmissions") or 0)
+                r["failed"] += bool(failed)
+                if ip == s.get("src_ip") and scope_of(s.get("dst_ip") or "") == "public" and t.get("syn_rtt_ms") is not None:
+                    r["rtts"].append(float(t["syn_rtt_ms"]))
+    for r in rows.values():
+        rtts = sorted(r.pop("rtts"))
+        r["rtt_ms"] = rtts[len(rtts) // 2] if rtts else None
+        r["resent_pct"] = round(100 * r["resent"] / r["packets"], 1) if r["packets"] else 0.0
+        if r["packets"] >= 200 and r["resent"] >= 0.05 * r["packets"]:
+            add("health", 3, [r["ip"]], "Connections keep losing packets",
+                f"{r['resent_pct']}% of the packets in {r['ip']}'s connections had to be sent again (on a healthy network, "
+                "under 1%): calls stutter, and pages and file copies crawl",
+                "Check its Wi-Fi signal (move it or the access point closer) or its cable and switch port; if most "
+                "devices show it, check the router and the internet line.", f"ip.addr == {r['ip']} && tcp.analysis.retransmission")
+    return sorted(rows.values(), key=lambda r: (-r["resent_pct"], -r["failed"], r["ip"]))
+
+
 def _hygiene(sessions, add, scope_of=_scope_of) -> None:
-    """Weaknesses the network's own traffic shows that a setting fixes: SMB1 and old TLS on local
-    servers, name broadcasts any device can answer, WPAD lookups, and lookups that skip the
-    office's resolver."""
-    smb1, old_tls, names, wpad, out_dns, resolvers = {}, {}, {}, set(), {}, set()
+    """Weaknesses the network's own traffic shows that a setting fixes: local devices the internet
+    can reach, SMB1 and old TLS on local servers, name broadcasts any device can answer, WPAD
+    lookups, and lookups that skip the office's resolver."""
+    smb1, old_tls, names, wpad, out_dns, resolvers, exposed, certs = {}, {}, {}, set(), {}, set(), {}, {}
     for s in sessions:
         src, dst, port = s.get("src_ip") or "", s.get("dst_ip") or "", s.get("dst_port")
         mine, theirs = scope_of(src) in LOCAL, scope_of(dst)
+        if s.get("proto") == "tcp" and theirs in LOCAL and scope_of(src) == "public" and (s.get("tcp") or {}).get("handshake"):
+            exposed.setdefault((dst, port), set()).add(src)  # (it accepted a connection from the internet)
         head = s.get("stream_head") or {}
         if s.get("app") == "smb" and theirs in LOCAL and head.get("s2c_from_start") and head.get("s2c", "")[8:16] == "ff534d42":
             smb1.setdefault(dst, set()).add(src)  # (the server answered in SMB1: a client merely offering it is normal)
         version = (s.get("tls") or {}).get("server_version")
         if version in OLD_TLS and theirs in LOCAL:
             old_tls[dst] = min(version, old_tls.get(dst, version))
+        cert = (s.get("tls") or {}).get("cert")
+        if cert and theirs in LOCAL and (dst not in certs or s.get("start", 0) > certs[dst][1]):
+            certs[dst] = (cert, s.get("start", 0))  # (the newest it showed, judged on the day it was shown)
         if s.get("proto") == "udp" and port in (5355, 137) and mine:
             names.setdefault(src, set()).add("LLMNR" if port == 5355 else "NetBIOS")
         if mine and any(str(q.get("qname") or "").lower().split(".")[0] == "wpad" for q in s.get("dns") or []):
@@ -138,12 +186,33 @@ def _hygiene(sessions, add, scope_of=_scope_of) -> None:
                 resolvers.add(dst)
             elif theirs == "public":
                 out_dns.setdefault(src, set()).add(f"{dst}{' (DNS over TLS)' if port == 853 else ''}")
+    for (server, port), outside in sorted(exposed.items()):
+        what = EXPOSED.get(port) or WEB_PORTS.get(port) or f"TCP port {port}"
+        priority = 1 if port in EXPOSED else 3 if port in WEB_PORTS else 2
+        add("exposed", priority, [server], f"{what} reachable from the internet",
+            f"{len(outside)} address{'es' if len(outside) != 1 else ''} on the internet connected to {server} on port {port} "
+            "and it answered" + (": anyone can try passwords and known attacks on it" if priority == 1 else ""),
+            "If it isn't meant to be public, close the port forward on the router; if it is, keep it updated." if priority == 3
+            else "Close the port forward on the router (and turn off UPnP if a device opened it itself); reach it through "
+            "a VPN instead.", f"ip.dst == {server} && tcp.dstport == {port} && tcp.flags.syn == 1 && tcp.flags.ack == 0")
     for server, clients in smb1.items():
         add("service", 1, [server], "SMB version 1 offered",
             f"{server} answered {len(clients)} device{'s' if len(clients) != 1 else ''} in SMB version 1, the version "
             "WannaCry and NotPetya spread through; Microsoft no longer installs it",
             "Turn SMB1 off on it (on Windows: Turn Windows features on or off, SMB 1.0/CIFS); a device that speaks only "
             "SMB1 needs updating or replacing.", f"ip.addr == {server} && smb")
+    for server, (cert, seen) in sorted(certs.items()):
+        days = (cert["not_after"] - seen) / 86400
+        if days >= 30:
+            continue
+        name = f"“{cert['subject']}”" if cert["subject"] else "its certificate"
+        add("cert", 2 if days < 0 else 3, [server], "Expired certificate" if days < 0 else "Certificate about to expire",
+            f"{server} showed {name}, " + (f"which expired {_when(cert['not_after'])}: every visitor gets a warning, and "
+                                           "people learn to click through the one that would warn them of an impostor"
+                                           if days < 0 else f"which expires {_when(cert['not_after'])}, in {round(days)} days"),
+            "Renew it" + (" (it signed itself: renew it on the device, then trust the new one where it's used)"
+                          if cert["self_signed"] else f" with {cert['issuer'] or 'whoever issued it'}") + ".",
+            f"ip.src == {server} && tls.record.content_type == 22")  # (its handshake, the certificate in it)
     for server, version in old_tls.items():
         add("tls", 2, [server], f"{OLD_TLS[version]} offered",
             f"{server} agreed to {OLD_TLS[version]}, which RFC 8996 retired: its encryption has known attacks",
@@ -180,7 +249,7 @@ def _etsi(ip: str, findings: list[dict], asset: dict, q: dict, software: dict) -
     old = [f for f in findings if f["kind"] == "software"]
     sent = int(q.get("open") or 0) - int(q.get("icmp") or 0)
     clear = max(0, sent - int(q.get("encrypted") or 0))
-    risky = [f for f in findings if f["kind"] == "service"]
+    risky = [f for f in findings if f["kind"] in ("service", "exposed")]
     services = asset.get("services") or []
     rows = {}
 
@@ -200,7 +269,7 @@ def _etsi(ip: str, findings: list[dict], asset: dict, q: dict, software: dict) -
 
     weak = [f"{len(logins)} clear-text login{'s' if len(logins) != 1 else ''}"] if logins else []
     weak += [f"{clear:,} of {sent:,} bytes it sent to the internet unencrypted"] if clear else []
-    weak += [f["what"] for f in risky + [f for f in findings if f["kind"] == "tls"]]
+    weak += [f["what"] for f in risky + [f for f in findings if f["kind"] in ("tls", "cert")]]
     if weak:
         rows["5.5"] = ("Concern", "; ".join(weak) + ".")
     elif sent:
@@ -238,13 +307,46 @@ def history(directory: str) -> list[dict]:
         if isinstance(data, list) else []
 
 
+REPORTS_KEPT = 200  # automatic reports kept (the oldest go)
+
+
+def reports_dir() -> str:
+    return os.path.join(paths.captures_dir(), "Checkup reports")
+
+
+def save_report(r: dict, page: str, directory: str | None = None) -> str:
+    """Save an automatic report as an owner-only HTML file named for when it was made; only the
+    newest REPORTS_KEPT stay."""
+    directory = directory or reports_dir()
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H%M", time.localtime(r["generated"]))
+    path = os.path.join(directory, f"{stamp} {file_name(r)}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(page)
+    made = sorted((n for n in os.listdir(directory) if re.match(r"\d{4}-\d{2}-\d{2} \d{4} .*\.html$", n)), reverse=True)
+    for old in made[REPORTS_KEPT:]:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(directory, old))
+    return path
+
+
+def clean_site(name: str) -> str:
+    """A site or client name as typed: no control characters, at most 80 characters."""
+    return re.sub(r"[\x00-\x1f\x7f]", "", name).strip()[:80]
+
+
 def remember(directory: str, r: dict) -> list[dict]:
     """Keep a network checkup's findings to compare later ones with: one entry per recording (the
-    same report made again replaces it), the newest recordings kept. Returns them all."""
+    same report made again replaces it), the newest recordings kept. Returns them all. A report
+    whose site is None takes the site its recording was given before."""
     rows = history(directory)
-    if r["kind"] != "network" or not r.get("fingerprint"):
+    mine = (r.get("fingerprint") or "")[:16]
+    if r.get("site") is None:
+        r["site"] = str(next((h.get("site") for h in rows if h["id"] == mine), "") or "") if mine else ""
+    if r["kind"] != "network" or not mine:
         return rows
-    entry = {"id": r["fingerprint"][:16], "first": r["first"], "last": r["last"], "generated": r["generated"],
+    entry = {"id": mine, "first": r["first"], "last": r["last"], "generated": r["generated"], "site": r["site"],
              "names": r["names"], "findings": [{k: f[k] for k in ("kind", "priority", "label", "what", "devices")}
                                                for f in r["findings"]]}
     rows = sorted([h for h in rows if h["id"] != entry["id"]] + [entry], key=lambda h: -float(h.get("first") or 0))[:KEEP]
@@ -260,6 +362,43 @@ def remember(directory: str, r: dict) -> list[dict]:
             os.unlink(tmp)
         raise
     return rows
+
+
+def _logo_type(data: bytes) -> str | None:
+    return "image/png" if data.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg" if data.startswith(b"\xff\xd8\xff") else None
+
+
+def save_logo(directory: str, data: bytes | None) -> None:
+    """Keep (or with None, remove) the logo shown on reports: a PNG or JPEG of at most 256 KB."""
+    path = os.path.join(directory, LOGO)
+    if data is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        return
+    if len(data) > LOGO_MAX or not _logo_type(data):
+        raise ValueError("the logo must be a PNG or JPEG of at most 256 KB")
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".logo-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def load_logo(directory: str) -> tuple[str, bytes] | None:
+    """(its type, its bytes), checked again as it is read."""
+    try:
+        with open(os.path.join(directory, LOGO), "rb") as fh:
+            data = fh.read(LOGO_MAX + 1)
+    except OSError:
+        return None
+    kind = _logo_type(data)
+    return (kind, data) if kind and len(data) <= LOGO_MAX else None
 
 
 def compare(r: dict, earlier: dict) -> dict:
@@ -295,7 +434,7 @@ th,td{border:1px solid #ddd;padding:5px 7px;text-align:left;vertical-align:top}t
 code{font:12px ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}.p1{color:#b3261e;font-weight:600}
 .p2{color:#8a5a00;font-weight:600}.tiles{display:flex;gap:12px;flex-wrap:wrap}
 .tile{border:1px solid #ccc;padding:8px 12px;min-width:120px}
-.tile b{display:block;font-size:20px}@media print{body{margin:0}h2{break-after:avoid}tr{break-inside:avoid}}"""
+.tile b{display:block;font-size:20px}.brand img{max-height:56px;max-width:240px}@media print{body{margin:0}h2{break-after:avoid}tr{break-inside:avoid}}"""
 
 
 def _when(t) -> str:
@@ -324,14 +463,18 @@ def _table(head: list[str], rows: list[list[str]]) -> str:
             + "</table></div>")
 
 
-def render(r: dict) -> str:
-    """The report as one self-contained HTML page (print it to PDF from any browser)."""
+def render(r: dict, by: str = "", logo: tuple[str, bytes] | None = None) -> str:
+    """The report as one self-contained HTML page (print it to PDF from any browser), with who made
+    it and their logo, if set."""
     e = html.escape
-    title = f"Device report: {r['device']}" if r["kind"] == "device" else "Network checkup"
+    title = (f"Device report: {r['device']}" if r["kind"] == "device" else "Network checkup") + \
+        (f": {r['site']}" if r.get("site") else "")
     out = [f"<!doctype html><html lang=en><head><meta charset=utf-8><title>{e(title)}</title><style>{CSS}</style></head><body>",
+           (f"<p class=brand><img alt=\"{e(by)}\" src=\"data:{logo[0]};base64,{base64.b64encode(logo[1]).decode()}\"></p>"
+            if logo else ""),
            f"<h1>{e(title)}</h1><p class=muted>{e(', '.join(r['names']))} · "
            f"recorded {_when(r['first'])} to {_when(r['last'])} · "
-           f"report made {_when(r['generated'])}</p>"]
+           f"report made {_when(r['generated'])}{f' by {e(by)}' if by else ''}</p>"]
     c = r["counts"]
     out.append(f"<div class=tiles><div class=tile><b>{c[1]}</b>to fix now</div><div class=tile><b>{c[2]}</b>to fix soon</div>"
                f"<div class=tile><b>{len(r['devices'])}</b>device{'s' if len(r['devices']) != 1 else ''}</div></div>")
@@ -385,6 +528,14 @@ def render(r: dict) -> str:
              f"{d['connections']:,}", "<br>".join(_where(t) for t in d["to"][:5]) or "—"] for d in r["left"]]))
     else:
         out.append("<p>Nothing was sent to the internet while this was recorded.</p>")
+    if r.get("health"):
+        out.append("<h2>Connection health</h2><p class=small>Each device's connections: how many packets had to be sent again "
+                   "(on a healthy network, under 1%), attempts nobody answered or that were refused, and the typical time to "
+                   "reach a server on the internet.</p>" + _table(
+                       ["Device", "Connections", "Packets sent again", "Not answered or refused", "Round trip to the internet"], [
+                           [f"<code class=ip>{e(h['ip'])}</code>", f"{h['connections']:,}", f"{h['resent_pct']}%",
+                            f"{h['failed']:,}", f"{h['rtt_ms']:.0f} ms" if h["rtt_ms"] is not None else "—"]
+                           for h in r["health"][:20]]))
     out.append("<h2>How this was made</h2><p class=small>ANTA read a recording of the network's traffic and sent nothing to any "
                "device. It sees only what crossed the point where the recording was made, and passwords are never kept. "
                "Each finding's evidence is a filter that shows the packets behind it.</p>")
@@ -396,5 +547,5 @@ def render(r: dict) -> str:
 
 
 def file_name(r: dict) -> str:
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", r["device"] or "network")
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", "_".join(x for x in (r.get("site"), r["device"] or "network") if x))
     return f"{'device_report' if r['kind'] == 'device' else 'network_checkup'}_{stem}.html"

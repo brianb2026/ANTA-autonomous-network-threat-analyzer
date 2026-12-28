@@ -244,3 +244,110 @@ def test_first_time_destinations(tmp_path):
     # With nothing recorded before the stretch, nothing can be called new.
     r = ledger.answer(log.dir, T - day - 1, T + 3600)
     assert r["since"] is None and r["first_time"] == [] and not any(t["new"] for d in r["devices"] for t in d["to"])
+
+
+def test_the_daily_fingerprint_in_a_folder(tmp_path, monkeypatch):
+    """The newest line's hash goes into a file in a folder the user chose, once a day and only when
+    something new was written; a log that isn't intact says so there. The folder must exist."""
+    import os
+    log, path = log_of(tmp_path, n=2, beats=False)
+    keep = tmp_path / "usb"
+    keep.mkdir()
+    first = ledger.anchor(log.dir, str(keep))
+    assert first["n"] == 2 and ledger.anchor(log.dir, str(keep)) is None  # (nothing new: nothing added)
+    log2 = flowlog.FlowLog(log.dir)
+    log2.write(session(start=T + 600, end=T + 605))
+    log2.close()
+    assert ledger.anchor(log.dir, str(keep))["n"] == 3
+    path.write_text(path.read_text().replace('"orig_bytes":1500', '"orig_bytes":15', 1))
+    log3 = flowlog.FlowLog(log.dir)
+    log3.write(session(start=T + 700, end=T + 705))
+    log3.close()
+    ledger.anchor(log.dir, str(keep))
+    lines = (keep / ledger.ANCHOR).read_text().splitlines()
+    assert [ln.split("line ")[1].split(":")[0] for ln in lines] == ["2", "3", "4"]
+    assert "not intact" in lines[-1] and "not intact" not in lines[1] and first["h"] in lines[0]
+
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+
+    async def go():
+        dash, c = await make_client()
+        try:
+            dash.flowlog.write(session(start=T, end=T + 5))
+            missing = (await c.put("/api/settings", headers=AUTH, json={"settings": {"anchor_dir": str(tmp_path / "nope")}})).status
+            ok = await (await c.put("/api/settings", headers=AUTH, json={"settings": {"anchor_dir": str(keep)}})).json()
+            (keep / ledger.ANCHOR).unlink()
+            written = await (await c.post("/api/ledger/anchor", headers=AUTH, json={})).json()
+            dash.flowlog.write(session(start=T + 9, end=T + 15, flow_id=2))
+            fresh = await dash._anchor()  # (written less than a day ago: not again yet)
+            old = __import__("time").time() - 2 * 86400
+            os.utime(keep / ledger.ANCHOR, (old, old))
+            due = await dash._anchor()
+            return missing, ok["settings"]["anchor_dir"], written, fresh, due
+        finally:
+            await c.close()
+    missing, saved, written, fresh, due = asyncio.run(go())
+    assert missing == 400 and saved == str(keep) and written["written"]["n"] == 1 and written["error"] == ""
+    assert fresh is None and due["n"] == 2
+
+
+def test_an_evidence_package_anyone_can_check(tmp_path, monkeypatch):
+    """The package holds the stretch's days of the log, the answer and a checker that runs on
+    plain Python: it passes an intact log, matches a hash kept elsewhere, and catches an edit or
+    a whole rewritten log. Days before the stretch stay out."""
+    import subprocess
+    import sys
+    import zipfile
+    monkeypatch.setattr(flowlog, "_now", lambda: T - 86400)
+    log, _ = log_of(tmp_path, n=1, beats=False)  # (the day before: not in the package)
+    monkeypatch.setattr(flowlog, "_now", lambda: T)
+    log, path = log_of(tmp_path, n=3)
+    kept = ledger.verify(log.dir)["head"]["h"]
+    out = tmp_path / "evidence.zip"
+    done = ledger.package(log.dir, T - 1, T + 3600, str(out), ledger.answer(log.dir, T - 1, T + 3600))
+    assert done["files"] == 1 and done["intact"]
+
+    def check(*args, edit=None):
+        where = tmp_path / f"open{len(list(tmp_path.glob('open*')))}"
+        zipfile.ZipFile(out).extractall(where)
+        if edit:
+            f = where / "flows" / path.name
+            f.write_text(edit(f.read_text()))
+        r = subprocess.run([sys.executable, "-I", str(where / "verify.py"), *args], capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout, where
+    code, text, where = check(kept)
+    assert code == 0 and "all intact" in text and f"matches line {done['head']['n']}" in text
+    assert sorted(p.name for p in where.iterdir()) == ["README.txt", "answer.json", "flows", "verify.py"]
+    assert [p.name for p in (where / "flows").iterdir()] == [path.name]
+    readme = (where / "README.txt").read_text()
+    for name in ("answer.json", "verify.py", f"flows/{path.name}"):
+        data = (where / name).read_bytes()
+        assert f"{hashlib.sha256(data).hexdigest()}  {name}" in readme
+    assert json.loads((where / "answer.json").read_text())["devices"][0]["ip"] == "10.0.0.5"
+    code, text, _ = check(edit=lambda t: t.replace('"orig_bytes":1500', '"orig_bytes":15', 1))
+    assert code == 1 and "changed after it was written" in text
+    code, text, _ = check(edit=lambda t: "".join(t.splitlines(True)[:1] + t.splitlines(True)[2:]))  # (a line removed)
+    assert code == 1 and "doesn't follow the line before it" in text
+    # A rewritten log (every hash redone) is intact on its own, but doesn't have the kept hash.
+    other = flowlog.FlowLog(str(tmp_path / "forged"))
+    for i in range(4):
+        other.write(session(src="10.0.0.5", dst="198.51.100.66", start=T + i * 60, end=T + i * 60 + 5, flow_id=i))
+    other.close()
+    forged = (tmp_path / "forged" / path.name).read_text()
+    code, text, _ = check(kept, edit=lambda t: forged)
+    assert code == 1 and "all intact" in text and "no line here has it" in text
+
+    monkeypatch.setenv("ANTA_DATA_DIR", str(tmp_path / "data"))
+
+    async def go():
+        dash, c = await make_client()
+        try:
+            dash.flowlog.write(session(start=T, end=T + 5))
+            bad = (await c.post("/api/ledger/package", headers=AUTH, json={"from": "x"})).status
+            r = await (await c.post("/api/ledger/package", headers=AUTH, json={"from": T - 60, "to": T + 60})).json()
+            body = await (await c.get(r["download"], headers=AUTH)).read()
+            return bad, r, body
+        finally:
+            await c.close()
+    bad, r, body = asyncio.run(go())
+    assert bad == 400 and r["name"] == "ANTA evidence 2026-09-21.zip" and r["files"] == 1 and body[:4] == b"PK\x03\x04"

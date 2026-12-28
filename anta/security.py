@@ -151,6 +151,13 @@ def validate_session(rec: dict) -> dict:
         v = t.get("server_version")
         if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 0xFFFF:
             out["tls"]["server_version"] = v  # (the version the server agreed to: checkup.py flags old ones)
+        c = t.get("cert")
+        if isinstance(c, dict) and all(isinstance(c.get(k), int) and not isinstance(c.get(k), bool)
+                                       and -(2 ** 40) < c[k] < 2 ** 40 for k in ("not_before", "not_after")):
+            out["tls"]["cert"] = {"subject": _str(c.get("subject"), "tls.cert.subject", 128),
+                                  "issuer": _str(c.get("issuer"), "tls.cert.issuer", 128),
+                                  "not_before": c["not_before"], "not_after": c["not_after"],
+                                  "self_signed": c.get("self_signed") is True}  # (the server's own: checkup.py)
         if t.get("decrypted"):
             out["tls"]["decrypted"] = True  # read with the user's TLS key log
     else:

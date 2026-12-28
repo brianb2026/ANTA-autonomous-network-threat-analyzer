@@ -13,6 +13,7 @@ Security model
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hmac
 import ipaddress
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from collections import Counter, defaultdict
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -125,6 +127,8 @@ class Dashboard:
             self.flowlog.prune()
         # The demo's own flow log: it records like a live capture, apart from the real one, fresh each run.
         self.demolog = flowlog.FlowLog(os.path.join(self.prefs_dir, "demo-flows"))
+        self.anchor_error = ""  # (why the flow log's hash couldn't be written to the chosen folder)
+        self._auto_since, self._auto_task, self._site = 0.0, None, ""  # (automatic checkups; the site last named)
         self._demo_beat = 0.0
         self.analyzer.intel = self.intel
         self.analyzer.geo = self.geo
@@ -292,9 +296,20 @@ class Dashboard:
 
     async def flusher(self) -> None:
         """Coalesce alert updates so a busy channel doesn't flood the browser."""
-        last_summary = last_beat = 0.0
+        last_summary = last_beat = last_anchor = 0.0
         while True:
             await asyncio.sleep(0.25)
+            hours = self.settings["auto_checkup_hours"]
+            if not (hours and self._capturing()):
+                self._auto_since = 0.0  # (the clock starts with each live capture)
+            elif not self._auto_since:
+                self._auto_since = time.time()
+            elif time.time() - self._auto_since >= hours * 3600 and not (self._auto_task and not self._auto_task.done()):
+                self._auto_since = time.time()
+                self._auto_task = asyncio.create_task(self._auto_checkup())
+            if self.settings["anchor_dir"] and time.time() - last_anchor >= flowlog.HEARTBEAT:
+                last_anchor = time.time()
+                await self._anchor()
             if self._capturing() and self.settings["flowlog_live"] and time.time() - last_beat >= flowlog.HEARTBEAT:
                 last_beat = time.time()  # (the flow log shows the recorder was running: ledger.py)
                 es = self.analyzer.engine_stats
@@ -1948,28 +1963,85 @@ class Dashboard:
         result["scoped"] = bool(scope)
         return result
 
+    async def _anchor(self, force: bool = False) -> dict | None:
+        """The flow log's newest hash into the chosen folder, once a day (or now, with force)."""
+        path = os.path.join(self.settings["anchor_dir"], ledger.ANCHOR)
+        with contextlib.suppress(OSError):
+            if not force and time.time() - os.stat(path).st_mtime < 86400:
+                return None
+        self.flowlog.flush()
+        try:
+            done = await asyncio.get_running_loop().run_in_executor(None, ledger.anchor, self.flowlog.dir,
+                                                                    self.settings["anchor_dir"])
+            self.anchor_error = ""
+            return done
+        except OSError as exc:
+            self.anchor_error = f"couldn't write to the folder: {exc.strerror or exc}"
+            print(f"anta: flow log fingerprint: {exc}", file=sys.stderr)
+            return None
+
+    async def anchor_now(self, request: web.Request) -> web.Response:
+        if not self.settings["anchor_dir"]:
+            return json_response({"error": "choose a folder first"}, status=400)
+        done = await self._anchor(force=True)
+        return json_response({"written": done, "error": self.anchor_error})
+
+    async def native_choose_folder(self, request: web.Request) -> web.Response:
+        """The system's folder chooser (for where the flow log's hash is kept)."""
+        if self.native is None:
+            return json_response({"error": "not running in the desktop app"}, status=404)
+        path = await asyncio.get_running_loop().run_in_executor(None, self.native.choose_folder)
+        return json_response({"path": path or None})
+
     async def ledger_get(self, request: web.Request) -> web.Response:
         """The recorded history (ledger.py): what left the network between ?from= and ?to= (epoch
         seconds; the last 24 hours by default), whether the flow log is intact, and whether the
         recorder was running throughout."""
+        try:
+            log, demo, first, last = await self._ledger_window(request.query)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        result = await asyncio.get_running_loop().run_in_executor(None, ledger.answer, log.dir, first, last)
+        result["recording"] = self._capturing() and bool(self.settings["flowlog_live"])
+        result["demo"] = demo
+        result["dir"] = log.dir
+        result["anchor"] = {"dir": self.settings["anchor_dir"], "error": self.anchor_error, "file": ledger.ANCHOR}
+        return json_response(result)
+
+    async def _ledger_window(self, given) -> tuple:
+        """(the log, whether it is the demo's, first, last) for a stretch given as from/to."""
         now = time.time()
         demo = bool(self.sessions and self.sessions.state.get("demo"))
         log = self.demolog if demo else self.flowlog  # (while the demo is open: its own recording)
         log.flush()
-        loop = asyncio.get_running_loop()
-        first, last = await loop.run_in_executor(None, ledger.span, log.dir) if demo else (None, None)
+        first, last = await asyncio.get_running_loop().run_in_executor(None, ledger.span, log.dir) if demo else (None, None)
         try:
-            last = float(request.query.get("to") or last or now)
-            first = float(request.query.get("from") or first or last - 86400)
-        except ValueError:
-            return json_response({"error": "from and to must be times in seconds"}, status=400)
+            last = float(given.get("to") or last or now)
+            first = float(given.get("from") or first or last - 86400)
+        except (TypeError, ValueError):
+            raise ValueError("from and to must be times in seconds") from None
         if not (0 <= first < last <= now + 86400 and last - first <= 366 * 86400):
-            return json_response({"error": "choose a stretch of up to a year that ends before tomorrow"}, status=400)
+            raise ValueError("choose a stretch of up to a year that ends before tomorrow")
+        return log, demo, first, last
+
+    async def ledger_package(self, request: web.Request) -> web.Response:
+        """The stretch What left shows, as an evidence package (zip) to hand over."""
+        try:
+            log, demo, first, last = await self._ledger_window(await self._body(request))
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(None, ledger.answer, log.dir, first, last)
-        result["recording"] = self._capturing() and bool(self.settings["flowlog_live"])
-        result["demo"] = demo
-        result["dir"] = log.dir
-        return json_response(result)
+        fd, path = tempfile.mkstemp(prefix="anta_evidence_", suffix=".zip", dir=runtime_dir())
+        os.close(fd)
+        try:
+            done = await loop.run_in_executor(None, ledger.package, log.dir, first, last, path, result)
+        except OSError as exc:
+            self._remove(path)
+            return json_response({"error": f"couldn't make the package: {exc.strerror or exc}"}, status=500)
+        stamp = time.strftime("%Y-%m-%d", time.gmtime(first))
+        return json_response({**self._offer(path, f"ANTA {'demo ' if demo else ''}evidence {stamp}.zip", "application/zip"),
+                              **done})
 
     async def checkup_get(self, request: web.Request) -> web.Response:
         """The checkup report (checkup.py): the whole network for an IT client, or ?device= one
@@ -1983,31 +2055,75 @@ class Dashboard:
         since = request.query.get("since") or ""
         if since and not re.fullmatch(r"[0-9a-f]{16}", since):
             return json_response({"error": "since must name an earlier checkup"}, status=400)
+        site = checkup.clean_site(request.query["site"]) if "site" in request.query else None
+        if site is not None:
+            self._site = site
         try:
-            sessions = await self._sessions_in(request)
-            rows = await self._asset_rows(self._scope(request.query.get("scope")))
-            sw = await self._software(sessions)
-            q = await self._quiet(request)
-            try:
-                sealed = await self._seal_report()
-            except PacketError:
-                sealed = None  # (a live capture with nothing recorded yet: no file to fingerprint)
+            r = await self._checkup(request, device, since, site)
+            r["auto"] = {"hours": self.settings["auto_checkup_hours"], "dir": checkup.reports_dir()}
+            return json_response(r)
         except PacketError as exc:
             return json_response({"error": str(exc)}, status=exc.status)
+        except LookupError:
+            return json_response({"error": "that earlier checkup isn't kept any more"}, status=404)
+
+    async def _auto_checkup(self) -> str | None:
+        """Save a network checkup of the live capture so far into the reports folder. Not kept in the
+        checkup history: a growing capture is a new recording each time, and would crowd out others."""
+        try:
+            r = await self._checkup(types.SimpleNamespace(query={}), site=self._site, keep=False)
+            return await asyncio.get_running_loop().run_in_executor(None, checkup.save_report, r["report"], r["html"])
+        except (PacketError, OSError) as exc:
+            print(f"anta: automatic checkup: {exc}", file=sys.stderr)
+            return None
+
+    async def _checkup(self, request, device: str | None = None, since: str = "", site: str | None = None,
+                       keep: bool = True) -> dict:
+        """A checkup report as the endpoint returns it (also made on a schedule: _auto_checkup).
+        `site` None keeps the name the recording was given before."""
+        sessions = await self._sessions_in(request)
+        rows = await self._asset_rows(self._scope(request.query.get("scope")))
+        sw = await self._software(sessions)
+        q = await self._quiet(request)
+        try:
+            sealed = await self._seal_report()
+        except PacketError:
+            sealed = None  # (a live capture with nothing recorded yet: no file to fingerprint)
         loop = asyncio.get_running_loop()
         lg = await loop.run_in_executor(None, logins.report, sessions)
         r = await loop.run_in_executor(None, checkup.build, rows, sw, lg, q, sealed, list(self.analyzer.alerts.values()), device,
                                    sessions)
-        past = await loop.run_in_executor(None, checkup.remember, self.prefs_dir, r)
+        r["site"] = site if site is not None or keep else ""
+        past = await loop.run_in_executor(None, checkup.remember if keep else checkup.history, self.prefs_dir,
+                                          *((r,) if keep else ()))
         if since:
             earlier = next((h for h in past if h["id"] == since), None)
             if earlier is None:
-                return json_response({"error": "that earlier checkup isn't kept any more"}, status=404)
+                raise LookupError(since)
             r["since"] = checkup.compare(r, earlier)
         mine = (r.get("fingerprint") or "")[:16]
-        return json_response({"report": r, "html": checkup.render(r), "file_name": checkup.file_name(r),
-                              "history": [{"id": h["id"], "first": h.get("first"), "names": h.get("names") or [],
-                                           "findings": len(h["findings"])} for h in past if h["id"] != mine]})
+        same = [h for h in past if h["id"] != mine and (not r["site"] or str(h.get("site") or "").lower() == r["site"].lower())]
+        logo = await loop.run_in_executor(None, checkup.load_logo, self.prefs_dir)
+        by = self.settings["report_by"]
+        return {"report": r, "html": checkup.render(r, by, logo), "file_name": checkup.file_name(r),
+                "brand": {"by": by, "logo": logo is not None},
+                "history": [{"id": h["id"], "first": h.get("first"), "names": h.get("names") or [], "site": h.get("site") or "",
+                             "findings": len(h["findings"])} for h in same]}
+
+    async def put_report_logo(self, request: web.Request) -> web.Response:
+        """The logo on checkup reports: {"data": base64 of a PNG or JPEG} sets it, {"data": null} removes it."""
+        data = (await self._body(request)).get("data")
+        try:
+            raw = None if data is None else base64.b64decode(data, validate=True)
+        except (TypeError, ValueError):
+            return json_response({"error": "the logo must be base64"}, status=400)
+        try:
+            checkup.save_logo(self.prefs_dir, raw)
+        except ValueError as exc:
+            return json_response({"error": str(exc)}, status=400)
+        except OSError:
+            return json_response({"error": "could not save the logo"}, status=500)
+        return json_response({"logo": data is not None})
 
     async def software_list(self, request: web.Request) -> web.Response:
         """Installed software read from the outside (software.py): each device's programs and
@@ -2453,8 +2569,14 @@ class Dashboard:
 
     async def put_settings(self, request: web.Request) -> web.Response:
         body = await self._body(request)
+        changes = dict(body.get("settings") or {})
+        if isinstance(changes.get("anchor_dir"), str) and changes["anchor_dir"].strip():
+            folder = os.path.abspath(os.path.expanduser(changes["anchor_dir"].strip()))
+            if not os.path.isdir(folder):
+                return json_response({"error": "that folder doesn't exist"}, status=400)
+            changes["anchor_dir"] = folder
         try:
-            self.settings = settings.save({**self.settings, **(body.get("settings") or {})})
+            self.settings = settings.save({**self.settings, **changes})
         except OSError:
             return json_response({"error": "could not save the settings"}, status=500)
         self.flowlog.configure(self.settings["flowlog_days"], self.settings["flowlog_max_mb"])
@@ -2588,6 +2710,9 @@ class Dashboard:
         app.router.add_post("/api/keylog/clear", self.clear_keylog)
         app.router.add_post("/api/native/popout", self.native_popout)
         app.router.add_post("/api/native/choose-capture", self.native_choose_capture)
+        app.router.add_post("/api/native/choose-folder", self.native_choose_folder)
+        app.router.add_post("/api/ledger/anchor", self.anchor_now)
+        app.router.add_post("/api/ledger/package", self.ledger_package)
         app.router.add_get("/api/models", self.get_models)
         app.router.add_post("/api/models/active", self.set_active_model)
         app.router.add_post("/api/models/upload", self.upload_model)
@@ -2598,6 +2723,7 @@ class Dashboard:
         app.router.add_post("/api/alerts/{id}/review", self.review_alert)
         app.router.add_post("/api/intel/change", self.intel_change)
         app.router.add_post("/api/intel/recheck", self.intel_recheck)
+        app.router.add_put("/api/report/logo", self.put_report_logo)
         app.router.add_get("/api/settings", self.get_settings)
         app.router.add_put("/api/settings", self.put_settings)
         app.router.add_get("/api/recordings", self.list_recordings)

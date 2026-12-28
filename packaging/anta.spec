@@ -23,6 +23,7 @@ a = Analysis(
     datas=[
         (os.path.join(ROOT, "anta", "web"), "anta/web"),
         (os.path.join(ROOT, "anta", "geo"), "anta/geo"),  # the offline GeoIP table
+        (os.path.join(ROOT, "anta", "evidence"), "anta/evidence"),  # the checker put in evidence packages
         (os.path.join(ROOT, "models", "model.onnx"), "models"),
         (os.path.join(ROOT, "models", "meta.json"), "models"),
         (os.path.join(ROOT, "models", "calibration.npz"), "models"),  # what an added model is checked on

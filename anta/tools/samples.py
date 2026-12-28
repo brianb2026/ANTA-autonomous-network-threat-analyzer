@@ -1896,37 +1896,29 @@ def login_lab(secret: str = "Sup3rS3cret!") -> list:  # noqa: S107 - a made-up p
 
 def fuzz_seeds() -> tuple[list, str]:
     """Every sample plus the database lab, the LAN/recon labs (ARP, scan, DGA), the clear-text
-    logins lab and the HTTPS and HTTP/2 labs: the fuzzer's seeds, and the key log that
+    logins lab, the checkup's hygiene lab (server certificates) and the HTTPS and HTTP/2 labs: the fuzzer's seeds, and the key log that
     decrypts them."""
     frames = all_samples()
     https, keylog = https_lab()
     h2, h2_keys = h2_lab()
-    for lab in (database_lab, arp_spoof_lab, scan_lab, dga_lab, login_lab, lambda: https, lambda: h2):
+    for lab in (database_lab, arp_spoof_lab, scan_lab, dga_lab, login_lab, hygiene_lab, lambda: https, lambda: h2):
         for t, f in lab():
             frames.append((frames[-1][0] + 0.1 + t, f))
     return frames, keylog + h2_keys
 
 
-if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--fuzz-seeds"):
-        sys.exit("usage: python -m anta.tools.samples OUT.pcap [--fuzz-seeds]")
-    if len(sys.argv) == 3:
-        seeds, keylog = fuzz_seeds()
-        write_pcap(sys.argv[1], seeds)
-        with open(sys.argv[1].rsplit(".", 1)[0] + ".keys", "w") as fh:  # the fuzzer loads it beside the pcap
-            fh.write(keylog)
-    else:
-        write_pcap(sys.argv[1], all_samples())
-
-
 def hygiene_lab(t0=0.0):
     """An office on 192.168.80.0/24 with weaknesses IT fixes with a setting (checkup.py): name
     broadcasts (LLMNR, NBT-NS), a WPAD lookup, a laptop and a phone skipping the office resolver
-    (plain DNS, DNS over TLS), a NAS answering in SMB1, and a printer offering TLS 1.0. Beside them
-    a server answering in SMB2, and the office resolver forwarding to an outside one: not findings."""
+    (plain DNS, DNS over TLS), a NAS answering in SMB1, a printer offering TLS 1.0, and a PC whose
+    Remote Desktop and a web server the internet reaches, a NAS with an expired certificate and a
+    printer whose expires in 10 days. Beside them a server answering in SMB2, the office resolver
+    forwarding to an outside one, an SSH probe from outside nobody answered, a server with a valid
+    certificate and a site on the internet with an expired one: not findings."""
     import random
 
-    from anta.tools.pcapgen import tls_client_hello, tls_server_hello, BROWSER_CIPHERS, BROWSER_EXTS
+    from anta.tools.pcapgen import (BROWSER_CIPHERS, BROWSER_EXTS, tcp_frame, tls12_server_flight, tls_client_hello,
+                                    tls_server_hello, x509_cert)
 
     rng = random.Random(80)
     resolver = "192.168.80.1"
@@ -1958,4 +1950,29 @@ def hygiene_lab(t0=0.0):
     tcp("192.168.80.27", 51002, "192.168.80.31", 445, smb_negotiate, b"\x00\x00\x00\x45\xfeSMB" + bytes(64), 9)   # SMB2
     tcp("192.168.80.28", 51003, "192.168.80.32", 443, tls_client_hello("printer.local", BROWSER_CIPHERS, BROWSER_EXTS,
                                                                          rng=rng), old_hello(0x0301), 10)  # TLS 1.0
+    tcp("203.0.113.50", 40001, "192.168.80.40", 3389, b"\x03\x00\x00\x13\x0e\xe0" + bytes(13), b"\x03\x00\x00\x0b" + bytes(7), 11)
+    tcp("198.51.100.9", 40002, "192.168.80.40", 3389, b"\x03\x00\x00\x13\x0e\xe0" + bytes(13), b"\x03\x00\x00\x0b" + bytes(7), 12)
+    tcp("203.0.113.51", 40003, "192.168.80.41", 443, tls_client_hello("shop.example", BROWSER_CIPHERS, BROWSER_EXTS, rng=rng),
+        tls_server_hello(rng), 13)
+    frames.append((t0 + 14, tcp_frame("203.0.113.52", 40004, "192.168.80.42", 22, 1, 0, 0x02)))  # (a probe, unanswered)
+    now, day = 1_700_000_000 + t0, 86400
+    for n, (server, cn, issuer, ends) in enumerate([
+            ("192.168.80.33", "nas.office.example", "nas.office.example", now - 40 * day),  # expired, signed itself
+            ("192.168.80.34", "printer.office.example", "Office CA", now + 10 * day),       # expiring soon
+            ("192.168.80.35", "intranet.office.example", "Office CA", now + 300 * day),     # fine
+            ("198.51.100.20", "old.example", "Old CA", now - 5 * day)]):                    # someone else's: not ours
+        tcp("192.168.80.29", 41000 + n, server, 443, tls_client_hello(cn, BROWSER_CIPHERS, BROWSER_EXTS, rng=rng),
+            tls12_server_flight(rng, x509_cert(cn, issuer, now - 400 * day, ends), split=n == 0), 15 + n)
     return sorted(frames, key=lambda f: f[0])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--fuzz-seeds"):
+        sys.exit("usage: python -m anta.tools.samples OUT.pcap [--fuzz-seeds]")
+    if len(sys.argv) == 3:
+        seeds, keylog = fuzz_seeds()
+        write_pcap(sys.argv[1], seeds)
+        with open(sys.argv[1].rsplit(".", 1)[0] + ".keys", "w") as fh:  # the fuzzer loads it beside the pcap
+            fh.write(keylog)
+    else:
+        write_pcap(sys.argv[1], all_samples())

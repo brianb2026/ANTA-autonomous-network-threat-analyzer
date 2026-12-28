@@ -88,6 +88,57 @@ TOOLS.ledger = (box) => {
     proof.append(p, el("p", { class: "small muted" }, "Send it to someone you trust, or keep it off this computer: later it proves "
       + "nothing written before now was changed, even by someone who rewrote the whole log."));
   }
+  if (!d.demo) {  // (each day, the newest hash into a folder kept off this computer: a synced folder or a USB drive)
+    const a = d.anchor;
+    const keep = el("div", { class: "ck-bar" });
+    const folder = el("input", { type: "text", size: "40", placeholder: "A synced folder or a USB drive" });
+    folder.value = a.dir;
+    const msg = el("span", { class: a.error ? "small quiet-warn" : "small muted" },
+      a.error || (a.dir ? `Each day ANTA adds the newest hash to “${a.file}” there.` : ""));
+    const setFolder = async (path) => {
+      try {
+        const r = await api("/api/settings", "PUT", { settings: { anchor_dir: path } });
+        a.dir = folder.value = r.settings.anchor_dir;
+        msg.textContent = a.dir ? `Each day ANTA adds the newest hash to “${a.file}” there.` : "";
+      } catch (err) { msg.textContent = err.message; }
+    };
+    folder.addEventListener("change", () => setFolder(folder.value));
+    const choose = el("button", { type: "button", class: "tb small" }, "Choose…");
+    choose.addEventListener("click", async () => {
+      try {
+        const r = await api("/api/native/choose-folder", "POST");
+        if (r.path) await setFolder(r.path);
+      } catch { msg.textContent = "Type the folder's path."; }
+    });
+    const now = el("button", { type: "button", class: "tb small" }, "Write it now");
+    now.addEventListener("click", async () => {
+      try {
+        const r = await api("/api/ledger/anchor", "POST");
+        msg.textContent = r.error || (r.written ? `Added: ${r.written.line}` : `Already there: the newest line (${fmtNum(c.head.n)}) is in the file.`);
+      } catch (err) { msg.textContent = err.message; }
+    });
+    const fl = el("label", { class: "small" }, "Keep it in a folder each day ");
+    fl.append(folder);
+    keep.append(fl, choose, now, msg);
+    proof.append(keep);
+  }
+  if (c.head) {  // (the stretch, its lines and a checker to hand to an insurer, a lawyer or IT)
+    const pack = el("button", { type: "button", class: "tb small" }, "Save an evidence package…");
+    const note = el("span", { class: "small muted" }, "The log's lines for this stretch, the answer, and a checker anyone can run.");
+    pack.addEventListener("click", async () => {
+      pack.disabled = true;
+      try {
+        const r = await api("/api/ledger/package", "POST", { from: d.from, to: d.to });
+        saveDownload(r);
+        note.textContent = `Saved ${r.name}: ${fmtNum(r.files)} day${r.files === 1 ? "" : "s"} of the log, `
+          + (r.intact ? "intact." : "not intact (verify.py inside shows where).");
+      } catch (err) { note.textContent = err.message; }
+      pack.disabled = false;
+    });
+    const bar = el("div", { class: "ck-bar" });
+    bar.append(pack, note);
+    proof.append(bar);
+  }
   box.append(proof);
 
   const pct = Math.round(d.coverage * 1000) / 10;

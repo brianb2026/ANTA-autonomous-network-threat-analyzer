@@ -514,6 +514,124 @@ std::optional<TlsServerHello> parse_tls_server_hello(const std::string& buf, boo
     return sh;
 }
 
+// ------------------------------------------------------------------ certificates
+
+namespace {
+
+// One DER element at a time: its tag and its value.
+struct Der {
+    const uint8_t* p;
+    size_t n;
+    bool next(uint8_t& tag, Der& val) {
+        if (n < 2) return false;
+        tag = p[0];
+        size_t len = p[1], hdr = 2;
+        if (len & 0x80) {
+            size_t k = len & 0x7f;
+            if (k == 0 || k > 4 || n < 2 + k) return false;
+            len = 0;
+            for (size_t i = 0; i < k; ++i) len = (len << 8) | p[2 + i];
+            hdr += k;
+        }
+        if (len > n - hdr) return false;
+        val = {p + hdr, len};
+        p += hdr + len;
+        n -= hdr + len;
+        return true;
+    }
+};
+
+// A Name's common name (2.5.4.3), if it is a plain string.
+std::string der_cn(Der name) {
+    uint8_t t;
+    Der set;
+    while (name.next(t, set)) {
+        Der atv;
+        while (set.next(t, atv)) {
+            Der oid, val;
+            uint8_t vt;
+            if (atv.next(t, oid) && t == 0x06 && oid.n == 3 && std::memcmp(oid.p, "\x55\x04\x03", 3) == 0 &&
+                atv.next(vt, val) && (vt == 0x0c || vt == 0x13 || vt == 0x14 || vt == 0x16))
+                return std::string(reinterpret_cast<const char*>(val.p), std::min<size_t>(val.n, 128));
+        }
+    }
+    return "";
+}
+
+int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {  // (H. Hinnant's algorithm)
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const auto yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    return era * 146097 + static_cast<int64_t>(yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
+}
+
+// UTCTime (YYMMDDHHMMSSZ) or GeneralizedTime (YYYYMMDDHHMMSSZ) as seconds since 1970; 0 if neither.
+int64_t der_time(uint8_t tag, Der v) {
+    size_t yl = tag == 0x17 ? 2 : tag == 0x18 ? 4 : 0;
+    if (!yl || v.n < yl + 10) return 0;
+    auto num = [&](size_t at, size_t k) {
+        int x = 0;
+        for (size_t i = 0; i < k; ++i) {
+            if (v.p[at + i] < '0' || v.p[at + i] > '9') return -1;
+            x = x * 10 + (v.p[at + i] - '0');
+        }
+        return x;
+    };
+    int y = num(0, yl), mo = num(yl, 2), d = num(yl + 2, 2), h = num(yl + 4, 2), mi = num(yl + 6, 2), sec = num(yl + 8, 2);
+    if (y < 0 || mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 60) return 0;
+    if (yl == 2) y += y >= 50 ? 1900 : 2000;  // (RFC 5280 4.1.2.5.1)
+    return days_from_civil(y, static_cast<unsigned>(mo), static_cast<unsigned>(d)) * 86400 + h * 3600 + mi * 60 + sec;
+}
+
+bool parse_x509(const uint8_t* p, size_t n, TlsCert& c) {
+    Der all{p, n}, cert, tbs, x, alg, issuer, validity, subject, a, b;
+    uint8_t t, ti, tv, ts, t1, t2;
+    if (!all.next(t, cert) || t != 0x30 || !cert.next(t, tbs) || t != 0x30 || !tbs.next(t, x)) return false;
+    if (t == 0xa0 && !tbs.next(t, x)) return false;  // (the version, then the serial number)
+    if (!tbs.next(t, alg) || !tbs.next(ti, issuer) || !tbs.next(tv, validity) || !tbs.next(ts, subject) ||
+        ti != 0x30 || tv != 0x30 || ts != 0x30 || !validity.next(t1, a) || !validity.next(t2, b))
+        return false;
+    c.not_before = der_time(t1, a);
+    c.not_after = der_time(t2, b);
+    c.subject = der_cn(subject);
+    c.issuer = der_cn(issuer);
+    c.self_signed = issuer.n == subject.n && std::memcmp(issuer.p, subject.p, issuer.n) == 0;
+    return c.not_after != 0;
+}
+
+}  // namespace
+
+int parse_tls_certificate(const std::string& buf, TlsCert& cert) {
+    const auto* d = reinterpret_cast<const uint8_t*>(buf.data());
+    std::string hs;  // the handshake messages, their records joined
+    bool ended = false;
+    for (size_t pos = 0; pos + 5 <= buf.size();) {
+        if (d[pos] != 22) {  // (a Change Cipher Spec first: a resumed session sends no certificate)
+            ended = true;
+            break;
+        }
+        size_t len = (d[pos + 3] << 8) | d[pos + 4], take = std::min(len, buf.size() - pos - 5);
+        hs.append(buf, pos + 5, take);
+        if (take < len) break;
+        pos += 5 + len;
+    }
+    const auto* h = reinterpret_cast<const uint8_t*>(hs.data());
+    for (size_t o = 0; o + 4 <= hs.size();) {
+        size_t len = (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3];
+        if (h[o] == 11) {  // a list (3-byte length) of certificates (each with a 3-byte length), the server's first
+            if (o + 10 > hs.size()) return 0;
+            size_t clen = (h[o + 7] << 16) | (h[o + 8] << 8) | h[o + 9];
+            if (clen == 0 || clen + 6 > len) return -1;
+            if (o + 10 + clen > hs.size()) return 0;
+            return parse_x509(h + o + 10, clen, cert) ? 1 : -1;
+        }
+        if (h[o] != 2) return -1;  // (anything else before it: no certificate is sent)
+        o += 4 + len;
+    }
+    return ended ? -1 : 0;
+}
+
 // ------------------------------------------------------------------ DTLS
 
 bool DtlsHelloReader::on_datagram(const uint8_t* p, size_t len, bool from_client) {
