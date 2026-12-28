@@ -16,6 +16,7 @@ namespace {
 // Approximate heap cost of one buffered out-of-order segment (map node + vector).
 // Counting it means a flood of 1-byte segments hits the cap as fast as large ones.
 constexpr size_t kSegmentOverhead = 96;
+double shannon_bits_per_byte(const std::string& buf);  // (below)
 }  // namespace
 
 using wire::TCP_ACK;
@@ -701,8 +702,17 @@ void FlowTable::on_stream_data(Flow& f, Dir dir, const uint8_t* data, size_t len
         // TLS hellos are parsed as soon as they are complete so the buffer can go.
         if (looks_like_tls(buf)) {
             if (dir == Dir::ClientToServer && !f.tls) f.tls = parse_tls_client_hello(buf);
-            if (dir == Dir::ServerToClient && !f.tls_server) f.tls_server = parse_tls_server_hello(buf);
-            if (dir == Dir::ClientToServer ? f.tls.has_value() : f.tls_server.has_value()) release_app_buf(f, dir);
+            if (dir == Dir::ServerToClient && !f.tls_server && (f.tls_server = parse_tls_server_hello(buf))) {
+                f.entropy[d] = shannon_bits_per_byte(buf);  // (sampled as before the certificate was also read)
+                f.entropy_sample[d] = static_cast<uint32_t>(buf.size());
+            }
+            if (dir == Dir::ServerToClient && f.tls_server && !f.tls_cert_done) {  // then its certificate
+                TlsCert cert;
+                int got = f.tls_server->version > 0x0303 ? -1 : parse_tls_certificate(buf, cert);
+                if (got == 1) f.tls_cert = std::move(cert);
+                f.tls_cert_done = got != 0 || buf.size() >= f.app_limit[d];
+            }
+            if (dir == Dir::ClientToServer ? f.tls.has_value() : f.tls_cert_done) release_app_buf(f, dir);
         } else if (buf.size() >= f.app_limit[d]) {
             if (f.app_limit[d] <= 2048) release_app_buf(f, dir);  // unrecognised protocol: keep only the entropy
         }

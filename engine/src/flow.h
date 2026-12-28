@@ -223,6 +223,8 @@ struct Flow {
     std::optional<HttpResponse> http_response;
     std::optional<TlsClientHello> tls;
     std::optional<TlsServerHello> tls_server;
+    std::optional<TlsCert> tls_cert;  // the server's certificate, sent in the clear up to TLS 1.2
+    bool tls_cert_done = false;
     std::unique_ptr<QuicHelloReader> quic;  // UDP 443 until its Client Hello is read
     bool quic_done = false;
     std::unique_ptr<DtlsHelloReader> dtls;  // a DTLS flow until both hellos are read

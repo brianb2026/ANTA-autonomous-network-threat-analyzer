@@ -126,7 +126,7 @@ def _hygiene(sessions, add, scope_of=_scope_of) -> None:
     """Weaknesses the network's own traffic shows that a setting fixes: local devices the internet
     can reach, SMB1 and old TLS on local servers, name broadcasts any device can answer, WPAD
     lookups, and lookups that skip the office's resolver."""
-    smb1, old_tls, names, wpad, out_dns, resolvers, exposed = {}, {}, {}, set(), {}, set(), {}
+    smb1, old_tls, names, wpad, out_dns, resolvers, exposed, certs = {}, {}, {}, set(), {}, set(), {}, {}
     for s in sessions:
         src, dst, port = s.get("src_ip") or "", s.get("dst_ip") or "", s.get("dst_port")
         mine, theirs = scope_of(src) in LOCAL, scope_of(dst)
@@ -138,6 +138,9 @@ def _hygiene(sessions, add, scope_of=_scope_of) -> None:
         version = (s.get("tls") or {}).get("server_version")
         if version in OLD_TLS and theirs in LOCAL:
             old_tls[dst] = min(version, old_tls.get(dst, version))
+        cert = (s.get("tls") or {}).get("cert")
+        if cert and theirs in LOCAL and (dst not in certs or s.get("start", 0) > certs[dst][1]):
+            certs[dst] = (cert, s.get("start", 0))  # (the newest it showed, judged on the day it was shown)
         if s.get("proto") == "udp" and port in (5355, 137) and mine:
             names.setdefault(src, set()).add("LLMNR" if port == 5355 else "NetBIOS")
         if mine and any(str(q.get("qname") or "").lower().split(".")[0] == "wpad" for q in s.get("dns") or []):
@@ -162,6 +165,18 @@ def _hygiene(sessions, add, scope_of=_scope_of) -> None:
             "WannaCry and NotPetya spread through; Microsoft no longer installs it",
             "Turn SMB1 off on it (on Windows: Turn Windows features on or off, SMB 1.0/CIFS); a device that speaks only "
             "SMB1 needs updating or replacing.", f"ip.addr == {server} && smb")
+    for server, (cert, seen) in sorted(certs.items()):
+        days = (cert["not_after"] - seen) / 86400
+        if days >= 30:
+            continue
+        name = f"“{cert['subject']}”" if cert["subject"] else "its certificate"
+        add("cert", 2 if days < 0 else 3, [server], "Expired certificate" if days < 0 else "Certificate about to expire",
+            f"{server} showed {name}, " + (f"which expired {_when(cert['not_after'])}: every visitor gets a warning, and "
+                                           "people learn to click through the one that would warn them of an impostor"
+                                           if days < 0 else f"which expires {_when(cert['not_after'])}, in {round(days)} days"),
+            "Renew it" + (" (it signed itself: renew it on the device, then trust the new one where it's used)"
+                          if cert["self_signed"] else f" with {cert['issuer'] or 'whoever issued it'}") + ".",
+            f"ip.src == {server} && tls.record.content_type == 22")  # (its handshake, the certificate in it)
     for server, version in old_tls.items():
         add("tls", 2, [server], f"{OLD_TLS[version]} offered",
             f"{server} agreed to {OLD_TLS[version]}, which RFC 8996 retired: its encryption has known attacks",
@@ -218,7 +233,7 @@ def _etsi(ip: str, findings: list[dict], asset: dict, q: dict, software: dict) -
 
     weak = [f"{len(logins)} clear-text login{'s' if len(logins) != 1 else ''}"] if logins else []
     weak += [f"{clear:,} of {sent:,} bytes it sent to the internet unencrypted"] if clear else []
-    weak += [f["what"] for f in risky + [f for f in findings if f["kind"] == "tls"]]
+    weak += [f["what"] for f in risky + [f for f in findings if f["kind"] in ("tls", "cert")]]
     if weak:
         rows["5.5"] = ("Concern", "; ".join(weak) + ".")
     elif sent:

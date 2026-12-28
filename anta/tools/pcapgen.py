@@ -332,6 +332,34 @@ def _der(tag: int, content: bytes) -> bytes:
     return bytes([tag, 0x80 | len(size)]) + size + content
 
 
+def x509_cert(subject: str, issuer: str, not_before: float, not_after: float) -> bytes:
+    """A certificate's DER with these names and dates (the key and signature are filler)."""
+    import datetime
+
+    def name(cn):
+        return _der(0x30, _der(0x31, _der(0x30, _der(0x06, b"\x55\x04\x03") + _der(0x0C, cn.encode()))))
+
+    def when(t):
+        d = datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
+        return _der(0x17, d.strftime("%y%m%d%H%M%SZ").encode()) if d.year < 2050 else _der(0x18, d.strftime("%Y%m%d%H%M%SZ").encode())
+    sha256_rsa = _der(0x30, _der(0x06, bytes.fromhex("2a864886f70d01010b")) + _der(0x05, b""))
+    tbs = _der(0x30, _der(0xA0, _der(0x02, b"\x02")) + _der(0x02, b"\x01\x23") + sha256_rsa + name(issuer)
+               + _der(0x30, when(not_before) + when(not_after)) + name(subject) + _der(0x30, sha256_rsa + _der(0x03, b"\x00" + bytes(64))))
+    return _der(0x30, tbs + sha256_rsa + _der(0x03, b"\x00" + bytes(64)))
+
+
+def tls12_server_flight(rng: random.Random, cert: bytes, split: bool = False) -> bytes:
+    """A TLS 1.2 server's first flight: Server Hello, Certificate (in two records when split),
+    Server Hello Done."""
+    body = struct.pack("!H", 0x0303) + rng.randbytes(32) + b"\x00" + struct.pack("!HB", 0xC02F, 0)
+    hs = b"\x02" + struct.pack("!I", len(body))[1:] + body
+    chain = struct.pack("!I", len(cert))[1:] + cert
+    certs = b"\x0b" + struct.pack("!I", len(chain) + 3)[1:] + struct.pack("!I", len(chain))[1:] + chain
+    done = b"\x0e\x00\x00\x00"
+    parts = [hs, certs[:40], certs[40:] + done] if split else [hs + certs + done]
+    return b"".join(b"\x16\x03\x03" + struct.pack("!H", len(x)) + x for x in parts)
+
+
 def ocsp_response(rng: random.Random) -> bytes:
     """A well-formed OCSPResponse (status good) with random hashes and signature."""
     sha1 = _der(0x30, _der(0x06, bytes.fromhex("2b0e03021a")) + _der(0x05, b""))

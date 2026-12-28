@@ -536,6 +536,13 @@ std::string serialize(const Flow& f, bool final, const std::string& capture_path
             w.kv("ja3s_string", f.tls_server->ja3s);
             w.kv("ja4s", f.tls_server->ja4s);
         }
+        if (f.tls_cert) {
+            w.key("cert").begin_object();
+            w.kv("subject", f.tls_cert->subject).kv("issuer", f.tls_cert->issuer);
+            w.kv("not_before", f.tls_cert->not_before).kv("not_after", f.tls_cert->not_after);
+            w.kv("self_signed", f.tls_cert->self_signed);
+            w.end_object();
+        }
         if (f.tls_plain && f.tls_plain->dec.decrypting()) w.kv("decrypted", true);  // read with the user's key log
         w.end_object();
     }

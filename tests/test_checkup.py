@@ -112,9 +112,9 @@ console.log(JSON.stringify(asked.map((t) => { const r = cmdRead(t); return r.kin
 
 
 def test_weaknesses_a_setting_fixes(engine, tmp_path):
-    """samples.hygiene_lab: SMB1 and TLS 1.0 on local servers, name broadcasts, a WPAD lookup and
-    lookups skipping the office resolver are on the fix list; SMB2 and the resolver's own
-    forwarding are not."""
+    """samples.hygiene_lab: SMB1, TLS 1.0 and expired or expiring certificates on local servers,
+    name broadcasts, a WPAD lookup and lookups skipping the office resolver are on the fix list;
+    SMB2, the resolver's own forwarding and an outside site's expired certificate are not."""
     path = tmp_path / "hygiene.pcap"
     samples.write_pcap(str(path), samples.hygiene_lab())
     sessions = [r for r in run_engine(engine, "-r", str(path)) if r.get("type") == "session"]
@@ -127,6 +127,8 @@ def test_weaknesses_a_setting_fixes(engine, tmp_path):
         "Lookups that skip the office's resolver": (3, ["192.168.80.24", "192.168.80.25"]),
         "Remote Desktop reachable from the internet": (1, ["192.168.80.40"]),
         "A web server reachable from the internet": (3, ["192.168.80.41"]),
+        "Expired certificate": (2, ["192.168.80.33"]),
+        "Certificate about to expire": (3, ["192.168.80.34"]),
     }
     # With no office resolver in sight, asking an outside one is simply how the network works.
     alone = [s for s in sessions if s["dst_ip"] != "192.168.80.1"]
@@ -135,6 +137,11 @@ def test_weaknesses_a_setting_fixes(engine, tmp_path):
     # The printer's own report counts TLS 1.0 against communicating securely (ETSI 5.5).
     etsi = {x["id"]: x for x in checkup.build([], {}, {}, {}, None, [], "192.168.80.32", sessions)["etsi"]}
     assert etsi["5.5"]["status"] == "Concern" and "TLS 1.0" in etsi["5.5"]["evidence"]
+    # The NAS's certificate: expired, signed by itself; the printer's: 10 days left.
+    full = {f["what"]: f for f in checkup.build([], {}, {}, {}, None, [], None, sessions)["findings"]}
+    nas, printer = full["Expired certificate"], full["Certificate about to expire"]
+    assert "“nas.office.example”" in nas["why"] and "signed itself" in nas["fix"]
+    assert "in 10 days" in printer["why"] and "with Office CA" in printer["fix"]
     # Remote Desktop open to the internet is attack surface (ETSI 5.6).
     etsi = {x["id"]: x for x in checkup.build([], {}, {}, {}, None, [], "192.168.80.40", sessions)["etsi"]}
     assert etsi["5.6"]["status"] == "Concern" and "203.0.113" not in etsi["5.6"]["evidence"]
@@ -166,11 +173,11 @@ def test_compared_with_an_earlier_checkup(engine, tmp_path, monkeypatch):
         finally:
             await c.close()
     first, then, bad, gone, prefs = asyncio.run(go())
-    assert [h["findings"] for h in first["history"]] == [6] and (bad, gone) == (400, 404)
+    assert [h["findings"] for h in first["history"]] == [8] and (bad, gone) == (400, 404)
     since = then["report"]["since"]
     assert [(g["what"], g["devices"]) for g in since["gone"]] == [("SMB version 1 offered", ["192.168.80.30"])]
     assert [(g["what"], g["devices"]) for g in since["new"]] == [("Looks for a web proxy by name (WPAD)", ["192.168.80.23"])]
-    assert len(since["still"]) == 5 and "Since the checkup of" in then["html"]
+    assert len(since["still"]) == 7 and "Since the checkup of" in then["html"]
     path = os.path.join(prefs, checkup.HISTORY)
     kept = json.load(open(path))
     assert len(kept) == 2 and set(kept[0]["findings"][0]) == {"kind", "priority", "label", "what", "devices"}
@@ -239,3 +246,15 @@ def test_your_name_and_logo_on_reports(engine, tmp_path, monkeypatch):
     assert "by Northside IT&lt;b&gt;" in branded["html"] and 'src="data:image/png;base64,' in branded["html"]
     assert plain["brand"]["logo"] is False and "data:image" not in plain["html"]
     assert not os.path.exists(os.path.join(prefs, checkup.LOGO))
+
+
+def test_a_server_certificate_is_checked():
+    """tls.cert keeps its names (capped) and dates only when they're whole numbers."""
+    from anta.security import validate_session
+    base = {"type": "session", "flow_id": 1, "proto": "tcp", "src_ip": "10.0.0.1", "dst_ip": "10.0.0.2", "src_port": 5,
+            "dst_port": 443, "start": 1.0, "end": 2.0}
+    good = {"subject": "x" * 500, "issuer": "CA", "not_before": 1, "not_after": 2, "self_signed": 1}
+    out = validate_session({**base, "tls": {"cert": good}})["tls"]["cert"]
+    assert out == {"subject": "x" * 128, "issuer": "CA", "not_before": 1, "not_after": 2, "self_signed": False}
+    for bad in ({**good, "not_after": "2"}, {**good, "not_before": True}, {**good, "not_after": 2 ** 50}, "cert"):
+        assert "cert" not in validate_session({**base, "tls": {"cert": bad}})["tls"]

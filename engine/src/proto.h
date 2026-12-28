@@ -58,6 +58,17 @@ struct TlsServerHello {
     std::string ja3s, ja3s_hash, ja4s;
 };
 
+// The server's own certificate: the first in its Certificate message, which goes in the clear
+// up to TLS 1.2. Only names and dates are read (for expired certificates on local servers).
+struct TlsCert {
+    std::string subject, issuer;            // their common names
+    int64_t not_before = 0, not_after = 0;  // seconds since 1970, UTC
+    bool self_signed = false;               // issued by itself
+};
+// The certificate after the Server Hello in `buf` (the server's stream from its start):
+// 1 read, 0 not all here yet, -1 none will come (a resumed session, or not one to read).
+int parse_tls_certificate(const std::string& buf, TlsCert& cert);
+
 // Decode a (possibly compressed) DNS name at `off`; `next` is set past it (pointers not followed).
 bool read_dns_name(const uint8_t* msg, size_t len, size_t off, std::string& name, size_t& next);
 
