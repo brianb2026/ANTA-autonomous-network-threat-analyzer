@@ -114,7 +114,7 @@ TOOLS.ledger = (box) => {
     now.addEventListener("click", async () => {
       try {
         const r = await api("/api/ledger/anchor", "POST");
-        msg.textContent = r.error || (r.written ? `Added: ${r.written.line}` : "Nothing new was written since the last one.");
+        msg.textContent = r.error || (r.written ? `Added: ${r.written.line}` : `Already there: the newest line (${fmtNum(c.head.n)}) is in the file.`);
       } catch (err) { msg.textContent = err.message; }
     });
     const fl = el("label", { class: "small" }, "Keep it in a folder each day ");
